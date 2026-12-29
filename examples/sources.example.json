@@ -1,0 +1,20 @@
+{
+  "mixed_port": 7890,
+  "controller": "127.0.0.1:9090",
+  "log_level": "warning",
+  "subscriptions": [
+    {
+      "id": "tokyo-2",
+      "url": "https://<tokyo-host>/<token>/family.yaml",
+      "primary": true,
+      "name_override": "Tokyo-2"
+    },
+    {
+      "id": "us",
+      "url": "https://<us-host>/<token>/family.yaml",
+      "primary": false,
+      "name_override": "US-Ohio"
+    }
+  ],
+  "proxy_providers": {}
+}

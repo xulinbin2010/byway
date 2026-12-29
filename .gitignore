@@ -1,0 +1,28 @@
+# Credentials & local runtime state (NEVER commit)
+sources.json
+sources/
+secret
+config.yaml
+*.yaml
+*.yml
+!.github/workflows/*.yml
+!.github/workflows/*.yaml
+last-system-proxy.json
+ui/
+
+# Build artifacts & archives
+build/
+dist/
+*.app/
+*.gz
+*.tgz
+*.zip
+*.log
+
+# Python & OS
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.tmp/
+*.tmp

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos-test-and-build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Python unit tests (zero third-party Python dependencies)
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
+
+      - name: Check CLI entry point
+        run: |
+          chmod +x bin/mihomoctl
+          ./bin/mihomoctl --version
+          ./bin/mihomoctl --help
+
+      - name: Lint shell scripts
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n menubar/build_menubar.sh
+          zsh -n shell/proxy.zsh
+
+      - name: Build Universal Swift Menu Bar App (arm64 + x86_64)
+        run: |
+          MENUBAR_ARCH=universal MENUBAR_APP_DIR="$RUNNER_TEMP/MihomoMenuBar.app" bash menubar/build_menubar.sh
+          ARCHS="$(lipo -archs "$RUNNER_TEMP/MihomoMenuBar.app/Contents/MacOS/MihomoMenuBar")"
+          echo "Built architectures: $ARCHS"
+          echo "$ARCHS" | grep -q "arm64"
+          echo "$ARCHS" | grep -q "x86_64"
