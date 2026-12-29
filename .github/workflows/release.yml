@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -v
           zsh -n shell/proxy.zsh
-          bash -n install.sh uninstall.sh menubar/build_menubar.sh
+          bash -n shell/proxy.zsh install.sh uninstall.sh menubar/build_menubar.sh
 
       - name: Build Universal Byway.app (arm64 + x86_64)
         run: |

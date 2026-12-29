@@ -771,6 +771,34 @@ def _hash_files(paths: List[Path]) -> str:
     return h.hexdigest()
 
 
+def _shell_reload_hint(env: Optional[Dict[str, str]] = None) -> str:
+    env_map = os.environ if env is None else env
+    shell_name = Path(env_map.get("SHELL", "/bin/zsh")).name
+    home = Path(env_map.get("HOME", str(Path.home())))
+
+    def _disp(p: Path) -> str:
+        try:
+            return f"~/{p.relative_to(home)}"
+        except ValueError:
+            return str(p)
+
+    if shell_name == "zsh":
+        zdotdir = env_map.get("ZDOTDIR")
+        rc = Path(zdotdir) / ".zshrc" if zdotdir else home / ".zshrc"
+        return f"source {_disp(rc)}"
+    if shell_name == "bash":
+        for name in (".bash_profile", ".bash_login", ".profile", ".bashrc"):
+            cand = home / name
+            if cand.exists():
+                return f"source {_disp(cand)}"
+        return "source ~/.bash_profile"
+    if shell_name == "fish":
+        xdg = env_map.get("XDG_CONFIG_HOME")
+        base = Path(xdg) / "fish" if xdg else home / ".config" / "fish"
+        return f"source {_disp(base / 'conf.d' / 'byway.fish')}"
+    return "open a new terminal (ensure ~/.local/bin is in your PATH)"
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     """Safely upgrade Byway (and optionally core/UI) with zero downtime to core."""
     if not (REPO_ROOT / ".git").exists():
@@ -829,10 +857,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         REPO_ROOT / "menubar" / "MihomoMenuBar.swift",
         REPO_ROOT / "menubar" / "build_menubar.sh",
     ]
-    zsh_files = [REPO_ROOT / "shell" / "proxy.zsh"]
+    shell_files = [
+        REPO_ROOT / "shell" / "proxy.zsh",
+        REPO_ROOT / "shell" / "proxy.fish",
+    ]
     old_head = _git("rev-parse", "--short", "HEAD").stdout.strip()
     old_mb_hash = _hash_files(menubar_files)
-    old_zsh_hash = _hash_files(zsh_files)
+    old_shell_hash = _hash_files(shell_files)
 
     print(f"Updating {APP_NAME} at {REPO_ROOT} ...")
     pull = _git("pull", "--ff-only", timeout=60)
@@ -842,7 +873,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
     new_head = _git("rev-parse", "--short", "HEAD").stdout.strip()
     new_mb_hash = _hash_files(menubar_files)
-    new_zsh_hash = _hash_files(zsh_files)
+    new_shell_hash = _hash_files(shell_files)
 
     if old_head == new_head:
         print(f"{APP_NAME} toolkit already up to date ({new_head}).")
@@ -892,8 +923,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if u_rc != 0:
             return u_rc
 
-    if old_zsh_hash != new_zsh_hash:
-        print("\nShell wrapper updated — reload your current terminal with: source ~/.zshrc")
+    if old_shell_hash != new_shell_hash:
+        print(f"\nShell wrapper updated — reload your current terminal with: {_shell_reload_hint()}")
 
     return 0
 
@@ -2260,7 +2291,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 cmd_service(argparse.Namespace(action="start", target=target, controller=None, lines=60, clear=False))
 
     print("\nSetup complete! Next steps:")
-    print("  1. Reload your shell: source ~/.zshrc")
+    print(f"  1. Reload your shell: {_shell_reload_hint()}")
     print("  2. Turn off System Proxy in any existing proxy GUI (if running)")
     print("  3. Enable proxy: byway on && byway doctor  (alias: vpn on)")
     print("  4. Open MetaCubeXD panel: byway ui  (secret will be copied to clipboard automatically)")

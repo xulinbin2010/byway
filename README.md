@@ -25,7 +25,7 @@ Instead of bundling a 200 MB Electron/WebView shell, **Byway** pairs the officia
 | **Safety circuit breakers** | `service start` checks port conflicts; `proxy on` verifies both `mixed-port` and Controller `/version` (`200`) and refuses to overwrite another client's system proxy unless `--force` is passed; `service stop` clears our system proxy before stopping core. |
 | **3-second emergency `rescue`** | `byway rescue` (or `vpn rescue`) unloads LaunchAgents and clears system proxies across all macOS network services immediately. |
 | **Security-first dashboard UX** | Random 32-byte Controller secret (`0600`), localhost-only binding + strict CORS. `byway ui` and the menu bar open a clean `http://127.0.0.1:9090/ui` URL (never leaking the secret into browser history) while copying the secret to your clipboard for one-time `Cmd+V` setup. |
-| **Fast terminal env sync** | `shell/proxy.zsh` reads `scutil --proxy` and probes the local port with `nc` in milliseconds—no Python startup penalty on every new terminal tab. |
+| **Fast terminal env sync** | `shell/proxy.zsh` (Zsh & Bash) and `shell/proxy.fish` (Fish) read `scutil --proxy` and probe the local port with `nc` in milliseconds—no Python startup penalty on every new terminal tab. |
 | **Zero-Xcode menu bar install** | Compiles `Byway.app` natively when Xcode Command Line Tools are installed, or automatically downloads a SHA256-verified Universal (`arm64` + `x86_64`) bundle from GitHub Releases. |
 
 ---
@@ -35,7 +35,7 @@ Instead of bundling a 200 MB Electron/WebView shell, **Byway** pairs the officia
 | Dimension | **Byway** | Clash Verge (Rev) |
 |---|---|---|
 | **Runtime footprint** | Native AppKit menu bar (`~600 KB`) + Python CLI + on-demand browser MetaCubeXD (0 MB idle UI) | Tauri/WebView desktop window |
-| **Terminal workflow** | Automatic `zsh` env sync on every tab, `byway env` per-tab override, `byway doctor`, 3-second `byway rescue` | Manual "Copy Env" paste |
+| **Terminal workflow** | Automatic `zsh` / `bash` / `fish` env sync on every tab, `byway env` per-tab override, `byway doctor`, 3-second `byway rescue` | Manual "Copy Env" paste |
 | **Multi-subscription & rules** | Native multi-subscription merger + `byway sub` / `byway rule` in one `sources.json` with `mihomo -t` rollback | GUI profiles + Merge/JS script overrides |
 | **Menu bar UX** | Pure `NSMenu`: `Rule/Global/Direct` switch, all groups + inline latency + per-group test, zero-idle live speed | Full GUI + tray |
 | **TUN mode** | Planned (on-demand privileged switch); currently System Proxy + terminal env | Built-in via persistent Service Mode |
@@ -60,10 +60,10 @@ cd byway
 
 ### 2. Run the Interactive Setup Wizard
 
-Reload your shell and run `byway init`:
+Reload your shell (Zsh, Bash, and Fish are auto-detected by `install.sh`) and run `byway init`:
 
 ```bash
-source ~/.zshrc
+source ~/.zshrc   # Bash: source ~/.bash_profile | Fish: source ~/.config/fish/conf.d/byway.fish
 byway init
 ```
 
@@ -199,7 +199,9 @@ byway/
 ├── menubar/
 │   ├── BywayMenuBar.swift      # Native AppKit NSStatusItem menu bar app
 │   └── build_menubar.sh        # Compiles native or Universal (arm64 + x86_64) Byway.app bundle
-├── shell/proxy.zsh             # Fast zsh startup env sync, `byway` command & `vpn` alias
+├── shell/
+│   ├── proxy.zsh               # Fast Zsh & Bash startup env sync, `byway` command & `vpn` alias
+│   └── proxy.fish              # Fast Fish startup env sync, `byway` command & `vpn` alias
 ├── launchd/                    # User LaunchAgent templates (ThrottleInterval: 5)
 ├── install.sh / uninstall.sh   # One-line installer/upgrader & clean uninstaller
 └── tests/test_mihomo_mac.py    # Isolated unit test suite

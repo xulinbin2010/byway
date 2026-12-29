@@ -9,6 +9,8 @@ import json
 import os
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -32,6 +34,7 @@ from mihomo_mac.builder import (
 from mihomo_mac.cli import (
     _effective_bypass_domains,
     _safe_extract_menubar_zip,
+    _shell_reload_hint,
     cmd_init,
     cmd_install_menubar,
     cmd_mode,
@@ -793,6 +796,223 @@ class TestUpgradeAndMenubarInstall(unittest.TestCase):
                     )
                 )
             self.assertEqual(rc_dirty, 1)
+
+    def test_shell_reload_hint_across_shells(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self.assertEqual(
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/bin/zsh"}),
+                "source ~/.zshrc",
+            )
+            zdot = home / ".config" / "zsh"
+            self.assertEqual(
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}),
+                "source ~/.config/zsh/.zshrc",
+            )
+            self.assertEqual(
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/bin/bash"}),
+                "source ~/.bash_profile",
+            )
+            (home / ".profile").write_text("# profile\n", encoding="utf-8")
+            self.assertEqual(
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/bin/bash"}),
+                "source ~/.profile",
+            )
+            self.assertEqual(
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/opt/homebrew/bin/fish"}),
+                "source ~/.config/fish/conf.d/byway.fish",
+            )
+            self.assertIn(
+                "PATH",
+                _shell_reload_hint({"HOME": str(home), "SHELL": "/opt/homebrew/bin/nu"}),
+            )
+
+    def test_proxy_zsh_works_in_both_zsh_and_bash(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        proxy_zsh = repo_root / "shell" / "proxy.zsh"
+        for shell_bin in ("/bin/bash", "/bin/zsh"):
+            if not Path(shell_bin).exists():
+                continue
+            script = (
+                f'BYWAY_CTL=/usr/bin/true source "{proxy_zsh}" && '
+                '_byway_set_env 127.0.0.1 17890 && '
+                'test "$http_proxy" = "http://127.0.0.1:17890" && '
+                'test "$all_proxy" = "socks5h://127.0.0.1:17890" && '
+                'byway env off >/dev/null && '
+                'test -z "${http_proxy:-}" && '
+                'vpn env status | grep -q "direct"'
+            )
+            proc = subprocess.run(
+                [shell_bin, "-c", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{shell_bin} failed: {proc.stderr}\n{proc.stdout}")
+
+    def test_install_sh_multi_shell_isolated_home(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("install.sh targets macOS (Darwin)")
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = repo_root / "install.sh"
+
+        def run_install(home: Path, extra_env: dict[str, str], args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME": str(home),
+                **extra_env,
+            }
+            return subprocess.run(
+                ["/bin/bash", str(install_sh), *(args or [])],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # 1. Fresh zsh (no ~/.zshrc yet) + idempotent rerun
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p1 = run_install(home, {"SHELL": "/bin/zsh"})
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertTrue((home / ".local/bin/byway").is_symlink())
+            self.assertTrue((home / ".local/bin/mihomoctl").is_symlink())
+            zshrc = (home / ".zshrc").read_text(encoding="utf-8")
+            self.assertIn("# >>> byway >>>", zshrc)
+            self.assertIn("shell/proxy.zsh", zshrc)
+            p2 = run_install(home, {"SHELL": "/bin/zsh"})
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual((home / ".zshrc").read_text(encoding="utf-8"), zshrc)
+
+        # 2. Custom ZDOTDIR
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            zdot = home / ".config" / "zsh"
+            p = run_install(home, {"SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue((zdot / ".zshrc").exists())
+            self.assertFalse((home / ".zshrc").exists())
+            self.assertIn("source ~/.config/zsh/.zshrc", p.stdout)
+
+        # 3. Bash with existing ~/.profile (must not shadow ~/.profile by creating ~/.bash_profile)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / ".profile").write_text("export FOO=bar\n", encoding="utf-8")
+            p = run_install(home, {"SHELL": "/bin/bash"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse((home / ".bash_profile").exists())
+            profile_txt = (home / ".profile").read_text(encoding="utf-8")
+            self.assertIn("BASH_VERSION", profile_txt)
+            self.assertIn("shell/proxy.zsh", profile_txt)
+            self.assertIn("source ~/.profile", p.stdout)
+
+        # 4. Bash fresh (creates ~/.bash_profile)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p = run_install(home, {"SHELL": "/bin/bash"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue((home / ".bash_profile").exists())
+            self.assertIn("source ~/.bash_profile", p.stdout)
+
+        # 5. Fish (writes conf.d/byway.fish, idempotent)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p1 = run_install(home, {"SHELL": "/opt/homebrew/bin/fish"})
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            fish_conf = home / ".config/fish/conf.d/byway.fish"
+            self.assertTrue(fish_conf.exists())
+            txt = fish_conf.read_text(encoding="utf-8")
+            self.assertIn("shell/proxy.fish", txt)
+            self.assertIn("fish_add_path", txt)
+            p2 = run_install(home, {"SHELL": "/opt/homebrew/bin/fish"})
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertIn("leaving unchanged", p2.stdout)
+
+        # 6. Unknown shell (nu): links CLI, skips rc files, exits 0 with helpful message
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p = run_install(home, {"SHELL": "/opt/homebrew/bin/nu"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue((home / ".local/bin/byway").is_symlink())
+            self.assertFalse((home / ".zshrc").exists())
+            self.assertIn("automatic shell integration supports zsh, bash, and fish", p.stdout)
+
+        # 7. --no-shell / --no-zshrc and --shell override
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            p = run_install(home, {"SHELL": "/bin/zsh"}, ["--no-shell"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse((home / ".zshrc").exists())
+            p_override = run_install(home, {"SHELL": "/bin/zsh"}, ["--shell", "fish"])
+            self.assertEqual(p_override.returncode, 0, p_override.stderr)
+            self.assertTrue((home / ".config/fish/conf.d/byway.fish").exists())
+            self.assertFalse((home / ".zshrc").exists())
+
+    def test_proxy_zsh_configured_port_fallback(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        proxy_zsh = repo_root / "shell" / "proxy.zsh"
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg_dir = home / ".config" / "byway"
+            cfg_dir.mkdir(parents=True)
+            # sources.json without mixed_port should still fall back to 7890
+            (cfg_dir / "sources.json").write_text('{"subscriptions": []}\n', encoding="utf-8")
+            script = f'HOME="{home}" BYWAY_CTL=/usr/bin/true source "{proxy_zsh}" && _byway_configured_port'
+            for shell_bin in ("/bin/bash", "/bin/zsh"):
+                if not Path(shell_bin).exists():
+                    continue
+                proc = subprocess.run([shell_bin, "-c", script], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "7890")
+
+    def test_uninstall_sh_cleans_multi_shell_configs_isolated(self) -> None:
+        if sys.platform != "darwin":
+            self.skipTest("uninstall.sh targets macOS (Darwin)")
+        repo_root = Path(__file__).resolve().parent.parent
+        uninstall_sh = repo_root / "uninstall.sh"
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Place a no-op stub at ~/.local/bin/byway so uninstall.sh never calls launchctl/networksetup
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            stub = bin_dir / "byway"
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+            zdot = home / ".config" / "zsh"
+            zdot.mkdir(parents=True)
+            (zdot / ".zshrc").write_text(
+                "export KEEP_ME=1\n\n# >>> byway >>>\nsource /x/shell/proxy.zsh\n# <<< byway <<<\n",
+                encoding="utf-8",
+            )
+            (home / ".profile").write_text(
+                "export PROFILE_KEEP=1\n\n# >>> byway >>>\n. /x/shell/proxy.zsh\n# <<< byway <<<\n",
+                encoding="utf-8",
+            )
+            fish_conf = home / ".config" / "fish" / "conf.d" / "byway.fish"
+            fish_conf.parent.mkdir(parents=True)
+            fish_conf.write_text("# >>> byway >>>\nsource /x/shell/proxy.fish\n# <<< byway <<<\n", encoding="utf-8")
+
+            env = {
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "HOME": str(home),
+                "SHELL": "/opt/homebrew/bin/fish",
+                "ZDOTDIR": str(zdot),
+            }
+            proc = subprocess.run(
+                ["/bin/bash", str(uninstall_sh)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(stub.exists())
+            self.assertFalse(fish_conf.exists())
+            self.assertEqual((zdot / ".zshrc").read_text(encoding="utf-8"), "export KEEP_ME=1\n")
+            self.assertEqual((home / ".profile").read_text(encoding="utf-8"), "export PROFILE_KEEP=1\n")
+            self.assertIn("set -e http_proxy", proc.stdout)
 
 
 if __name__ == "__main__":

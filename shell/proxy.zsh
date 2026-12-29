@@ -1,5 +1,5 @@
-# shell/proxy.zsh - Byway macOS shell integration (powered by Mihomo)
-# Source from ~/.zshrc (automatically added by install.sh):
+# shell/proxy.zsh - Byway macOS shell integration for Zsh & Bash (powered by Mihomo)
+# Source from ~/.zshrc or ~/.bash_profile (automatically added by install.sh):
 #   source /path/to/byway/shell/proxy.zsh
 
 _BYWAY_NO_PROXY="localhost,127.0.0.1,::1,.local,.lan,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,captive.apple.com"
@@ -68,11 +68,11 @@ _byway_configured_port() {
     if [[ ! -f "$cfg" ]]; then
         cfg="$HOME/.config/mihomo/sources.json"
     fi
+    local port=""
     if [[ -f "$cfg" ]]; then
-        /usr/bin/awk -F'[:, ]+' '/"mixed_port"/{print $3; exit}' "$cfg"
-    else
-        echo "7890"
+        port="$(/usr/bin/awk -F'[:, ]+' '/"mixed_port"/{print $3; exit}' "$cfg")"
     fi
+    echo "${port:-7890}"
 }
 
 byway() {

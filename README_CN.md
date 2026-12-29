@@ -25,7 +25,7 @@
 | **多重安全熔断** | `service start` 先检测端口占用；`proxy on` 双重预检本地端口与 Controller `/version`（`200`），检测到其他客户端占着系统代理时拒绝覆写；`service stop` 停内核前自动关闭指向本服务的系统代理。 |
 | **3 秒一键 `rescue` 急救** | `byway rescue`（或 `vpn rescue`）立即卸载后台服务并清空全部网卡系统代理，秒级恢复直连。 |
 | **安全优先的看板体验** | 首次构建生成 32 字节随机密钥（`0600`），仅绑定 `127.0.0.1` + 严格本机 CORS。`byway ui` 与菜单栏打开干净的 `http://127.0.0.1:9090/ui`（密钥绝不进 URL 与历史记录），同时自动复制密钥到剪贴板，首次按 `Cmd+V` 即可。 |
-| **无感终端环境跟随** | `shell/proxy.zsh` 直接用原生 `scutil --proxy` + `nc` 探测同步环境变量，新开终端零 Python 启动延迟；支持 `byway env off` / `byway env on` 单会话临时覆盖。 |
+| **无感终端环境跟随** | `shell/proxy.zsh`（兼容 Zsh 与 Bash）和 `shell/proxy.fish`（Fish）直接用原生 `scutil --proxy` + `nc` 探测同步环境变量，新开终端零 Python 启动延迟；支持 `byway env off` / `byway env on` 单会话临时覆盖。 |
 | **免 Xcode 开箱即用菜单栏** | 本机装有 Xcode Command Line Tools 时本地编译原生 `Byway.app`；未装 Xcode 时自动从 GitHub Releases 下载经 SHA256 校验的 Universal 通用二进制包。 |
 
 ---
@@ -60,10 +60,10 @@ cd byway
 
 ### 2. 运行交互式初始化向导
 
-重载 shell 并启动向导：
+重载 shell（`install.sh` 会自动识别 Zsh、Bash、Fish）并启动向导：
 
 ```bash
-source ~/.zshrc
+source ~/.zshrc   # Bash: source ~/.bash_profile | Fish: source ~/.config/fish/conf.d/byway.fish
 byway init
 ```
 
@@ -199,7 +199,9 @@ byway/
 ├── menubar/
 │   ├── BywayMenuBar.swift      # 原生 AppKit 菜单栏应用
 │   └── build_menubar.sh        # 支持本机架构或 Universal (arm64 + x86_64) Byway.app 编译
-├── shell/proxy.zsh             # 毫秒级 zsh 环境同步、`byway` 命令与 `vpn` 别名
+├── shell/
+│   ├── proxy.zsh               # 毫秒级 Zsh & Bash 环境同步、`byway` 命令与 `vpn` 别名
+│   └── proxy.fish              # 毫秒级 Fish 环境同步、`byway` 命令与 `vpn` 别名
 ├── launchd/                    # 用户级 LaunchAgent 模板（ThrottleInterval: 5）
 ├── install.sh / uninstall.sh   # 一键安装/升级与干净卸载脚本
 └── tests/test_mihomo_mac.py    # 隔离单元测试套件
@@ -214,7 +216,7 @@ byway/
 ## 卸载
 
 ```bash
-./uninstall.sh                  # 停止服务、清空系统代理、移除应用与 zshrc 注入（默认保留配置目录）
+./uninstall.sh                  # 停止服务、清空系统代理、移除应用与 shell 注入（默认保留配置目录）
 ./uninstall.sh --purge-config   # 同时删除 ~/.config/byway 与 ~/.config/mihomo
 ./uninstall.sh --purge-core     # 同时删除 ~/.local/bin/mihomo
 ```

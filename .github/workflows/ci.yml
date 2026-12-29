@@ -28,10 +28,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install zsh and ruby (for YAML 1.2 fallback & zsh lint)
+      - name: Install zsh, fish, and ruby (for YAML 1.2 fallback & shell lint)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh ruby
+          sudo apt-get install -y -qq zsh fish ruby
 
       - name: Run Python unit tests (zero third-party Python dependencies)
         run: |
@@ -50,7 +50,9 @@ jobs:
           bash -n install.sh
           bash -n uninstall.sh
           bash -n menubar/build_menubar.sh
+          bash -n shell/proxy.zsh
           zsh -n shell/proxy.zsh
+          fish -n shell/proxy.fish
 
   macos-menubar-build:
     name: macOS Universal Byway.app Build & Tests
