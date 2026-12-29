@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Byway
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `byway ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment (redact subscription URLs & secrets!)
+      description: Output of `sw_vers`, `uname -m`, `byway --version`, and `byway status`.
+      placeholder: |
+        - macOS version:
+        - Architecture (arm64 / x86_64):
+        - byway --version:
+        - byway status (redacted):
+    validations:
+      required: true

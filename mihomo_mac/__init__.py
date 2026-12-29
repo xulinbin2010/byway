@@ -1,13 +1,19 @@
-"""Lightweight macOS local Mihomo client toolkit."""
+"""Byway — Fast, silent, native proxy routing for macOS (powered by Mihomo)."""
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-DEFAULT_CONFIG_DIR_NAME = ".config/mihomo"
+APP_NAME = "Byway"
+APP_BUNDLE_ID = "dev.byway.menubar"
+
+DEFAULT_CONFIG_DIR_NAME = ".config/byway"
+LEGACY_CONFIG_DIR_NAME = ".config/mihomo"
 DEFAULT_MIHOMO_BIN_REL = ".local/bin/mihomo"
+DEFAULT_CLI_REL = ".local/bin/byway"
 DEFAULT_MIHOMO_CTL_REL = ".local/bin/mihomoctl"
-DEFAULT_MENUBAR_APP_REL = "Applications/MihomoMenuBar.app"
+DEFAULT_MENUBAR_APP_REL = "Applications/Byway.app"
+LEGACY_MENUBAR_APP_REL = "Applications/MihomoMenuBar.app"
 
 LAUNCHD_CORE_LABEL = "com.user.mihomo"
 LAUNCHD_MENUBAR_LABEL = "com.user.mihomo-menubar"

@@ -28,17 +28,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import (
+    APP_NAME,
     BYPASS_DOMAINS,
     DEFAULT_MENUBAR_APP_REL,
     GROUP_FINAL,
     GROUP_PROXY,
     LAUNCHD_CORE_LABEL,
     LAUNCHD_MENUBAR_LABEL,
+    LEGACY_MENUBAR_APP_REL,
     __version__,
 )
 from .builder import (
     ConfigError,
     DEFAULT_TEST_URL,
+    SAFE_ID_RE,
     build_config,
     default_config_dir,
     default_mihomo_bin,
@@ -49,6 +52,7 @@ from .builder import (
     parse_host_port,
     parse_subscription_content,
     redact_url,
+    save_sources,
     write_private_file,
 )
 
@@ -68,6 +72,9 @@ VIRTUAL_SERVICE_KEYWORDS = (
 )
 GITHUB_MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases"
 METACUBEXD_ZIP_URL = "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
+GITHUB_SELF_REPO = os.environ.get("BYWAY_GITHUB_REPO") or os.environ.get("MIHOMO_MAC_GITHUB_REPO") or "xulinbin2010/mihomo-mac"
+GITHUB_SELF_RELEASES_API = f"https://api.github.com/repos/{GITHUB_SELF_REPO}/releases"
+MENUBAR_RELEASE_ASSET = "Byway-universal.zip"
 
 
 def _eprint(msg: str) -> None:
@@ -376,8 +383,33 @@ def _disable_proxy_on_services(services: List[str], clear_pac: bool = False) -> 
             _run(["/usr/sbin/networksetup", "-setautoproxystate", svc, "off"], timeout=5)
 
 
-def _enable_proxy_on_services(services: List[str], port: int) -> None:
+def _effective_bypass_domains(cfg_dir: Path) -> List[str]:
+    merged: List[str] = []
+    seen: Set[str] = set()
+    extra: List[str] = []
+    if (cfg_dir / "sources.json").exists():
+        try:
+            extra = load_sources(cfg_dir).get("bypass_domains") or []
+        except ConfigError:
+            extra = []
+    for item in [*BYPASS_DOMAINS, *extra]:
+        norm = item.strip()
+        if not norm:
+            continue
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(norm)
+    return merged
+
+
+def _enable_proxy_on_services(
+    services: List[str],
+    port: int,
+    bypass_domains: Optional[List[str]] = None,
+) -> None:
     port_str = str(port)
+    bypass = bypass_domains if bypass_domains is not None else BYPASS_DOMAINS
     for svc in services:
         _run(["/usr/sbin/networksetup", "-setwebproxy", svc, "127.0.0.1", port_str], timeout=5, check=True)
         _run(["/usr/sbin/networksetup", "-setsecurewebproxy", svc, "127.0.0.1", port_str], timeout=5, check=True)
@@ -385,7 +417,7 @@ def _enable_proxy_on_services(services: List[str], port: int) -> None:
         _run(["/usr/sbin/networksetup", "-setwebproxystate", svc, "on"], timeout=5, check=True)
         _run(["/usr/sbin/networksetup", "-setsecurewebproxystate", svc, "on"], timeout=5, check=True)
         _run(["/usr/sbin/networksetup", "-setsocksfirewallproxystate", svc, "on"], timeout=5, check=True)
-        _run(["/usr/sbin/networksetup", "-setproxybypassdomains", svc, *BYPASS_DOMAINS], timeout=5, check=True)
+        _run(["/usr/sbin/networksetup", "-setproxybypassdomains", svc, *bypass], timeout=5, check=True)
 
 
 def _launchd_domain() -> str:
@@ -547,6 +579,323 @@ def _safe_extract_archive(raw_bytes: bytes, filename_hint: str, dest_dir: Path) 
         os.replace(new_dir, dest_dir)
         if old_dir.exists():
             shutil.rmtree(old_dir)
+
+
+def _has_working_swiftc() -> bool:
+    """Return True if Xcode / Command Line Tools swiftc is installed without triggering GUI prompts."""
+    if not Path("/usr/bin/swiftc").exists():
+        return False
+    proc = _run(["/usr/bin/xcode-select", "-p"], timeout=5)
+    if proc.returncode != 0:
+        return False
+    dev_dir = proc.stdout.strip()
+    return bool(dev_dir) and Path(dev_dir).exists()
+
+
+def _find_menubar_executable(app_dir: Path) -> Optional[Path]:
+    for name in ("Byway", "MihomoMenuBar"):
+        cand = app_dir / "Contents/MacOS" / name
+        if cand.exists():
+            return cand
+    return None
+
+
+def _default_menubar_exec() -> Path:
+    primary_app = Path.home() / DEFAULT_MENUBAR_APP_REL
+    if (primary_app / "Contents/MacOS/Byway").exists():
+        return primary_app / "Contents/MacOS/Byway"
+    legacy_app = Path.home() / LEGACY_MENUBAR_APP_REL
+    if (legacy_app / "Contents/MacOS/MihomoMenuBar").exists():
+        return legacy_app / "Contents/MacOS/MihomoMenuBar"
+    return primary_app / "Contents/MacOS/Byway"
+
+
+def _safe_extract_menubar_zip(
+    raw_bytes: bytes,
+    dest_app: Path,
+    expected_sha256: Optional[str] = None,
+) -> Path:
+    """Verify and atomically install Byway.app (or legacy MihomoMenuBar.app) from a zip archive."""
+    if expected_sha256:
+        actual = hashlib.sha256(raw_bytes).hexdigest().lower()
+        if actual != expected_sha256.lower():
+            raise RuntimeError(f"SHA256 mismatch: expected {expected_sha256}, got {actual}")
+
+    with tempfile.TemporaryDirectory(prefix="byway-menubar-") as td:
+        stage = Path(td)
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            for info in zf.infolist():
+                target = (stage / info.filename).resolve()
+                if not str(target).startswith(str(stage.resolve())):
+                    raise RuntimeError(f"Unsafe zip path rejected: {info.filename}")
+            zf.extractall(stage)
+
+        src_app: Optional[Path] = None
+        for app_name in ("Byway.app", "MihomoMenuBar.app"):
+            cand_app = stage / app_name
+            if _find_menubar_executable(cand_app) is not None:
+                src_app = cand_app
+                break
+        if src_app is None and _find_menubar_executable(stage) is not None:
+            src_app = stage
+        if src_app is None:
+            for child in stage.iterdir():
+                if child.is_dir() and child.name.endswith(".app") and _find_menubar_executable(child) is not None:
+                    src_app = child
+                    break
+        if src_app is None:
+            raise RuntimeError("Menu bar archive does not contain Byway.app/Contents/MacOS/Byway")
+
+        dest_app.parent.mkdir(parents=True, exist_ok=True)
+        new_app = dest_app.parent / f".{dest_app.name}.new.{os.getpid()}"
+        old_app = dest_app.parent / f".{dest_app.name}.old.{os.getpid()}"
+        if new_app.exists():
+            shutil.rmtree(new_app)
+        if old_app.exists():
+            shutil.rmtree(old_app)
+        shutil.copytree(src_app, new_app)
+        exec_bin = _find_menubar_executable(new_app)
+        if exec_bin is not None:
+            os.chmod(exec_bin, 0o755)
+        _run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(new_app)], timeout=5)
+        if dest_app.exists():
+            os.replace(dest_app, old_app)
+        os.replace(new_app, dest_app)
+        if old_app.exists():
+            shutil.rmtree(old_app)
+        return dest_app
+
+
+def _download_prebuilt_menubar(
+    dest_app: Path,
+    version: str = "latest",
+    expected_sha256: Optional[str] = None,
+    proxy: Optional[str] = None,
+) -> str:
+    endpoint = (
+        f"{GITHUB_SELF_RELEASES_API}/latest"
+        if version == "latest"
+        else f"{GITHUB_SELF_RELEASES_API}/tags/{version}"
+    )
+    req = urllib.request.Request(
+        endpoint,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": f"mihomoctl/{__version__}"},
+    )
+    release = json.loads(_urlopen_with_tls(req, timeout=30, proxy=proxy).decode("utf-8"))
+    tag = str(release.get("tag_name") or version)
+    assets = release.get("assets") or []
+    asset = next((a for a in assets if a.get("name") == MENUBAR_RELEASE_ASSET), None)
+    if asset is None:
+        asset = next(
+            (
+                a
+                for a in assets
+                if str(a.get("name") or "").startswith(("Byway", "MihomoMenuBar"))
+                and str(a.get("name") or "").endswith(".zip")
+            ),
+            None,
+        )
+    if asset is None:
+        raise RuntimeError(f"No prebuilt {MENUBAR_RELEASE_ASSET} asset found in release {tag}")
+
+    sha = expected_sha256
+    if not sha:
+        digest = asset.get("digest") or ""
+        if isinstance(digest, str) and digest.startswith("sha256:"):
+            sha = digest.split(":", 1)[1].strip()
+    if not sha:
+        checksum_asset = next((a for a in assets if "checksum" in str(a.get("name") or "").lower() or "sha256" in str(a.get("name") or "").lower()), None)
+        if checksum_asset:
+            c_req = urllib.request.Request(checksum_asset["browser_download_url"], headers={"User-Agent": f"mihomoctl/{__version__}"})
+            c_map = _parse_checksums_txt(_urlopen_with_tls(c_req, timeout=30, proxy=proxy).decode("utf-8"))
+            sha = c_map.get(asset["name"])
+
+    print(f"Downloading prebuilt {asset['name']} ({tag}) ...")
+    dl_req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": f"mihomoctl/{__version__}"})
+    raw = _urlopen_with_tls(dl_req, timeout=120, proxy=proxy)
+    _safe_extract_menubar_zip(raw, dest_app, expected_sha256=sha)
+    sha_note = "SHA256 verified" if sha else "SHA256 unavailable"
+    return f"{tag} ({sha_note})"
+
+
+def cmd_install_menubar(args: argparse.Namespace) -> int:
+    """Build MihomoMenuBar.app locally or install prebuilt Universal Release zip."""
+    dest_app = Path(args.dest).expanduser() if getattr(args, "dest", None) else (Path.home() / DEFAULT_MENUBAR_APP_REL)
+
+    if getattr(args, "from_zip", None):
+        zip_path = Path(args.from_zip).expanduser()
+        if not zip_path.exists():
+            _eprint(f"Archive not found: {zip_path}")
+            return 1
+        _safe_extract_menubar_zip(zip_path.read_bytes(), dest_app, expected_sha256=getattr(args, "sha256", None))
+        print(f"Installed menu bar app from archive -> {dest_app}")
+    else:
+        build_script = REPO_ROOT / "menubar" / "build_menubar.sh"
+        prefer_build = bool(getattr(args, "build", False))
+        prefer_prebuilt = bool(getattr(args, "prebuilt", False))
+        can_build = build_script.exists() and _has_working_swiftc()
+
+        if prefer_build and not can_build:
+            _eprint("Cannot compile from source: Xcode Command Line Tools (`swiftc`) not found. Run `xcode-select --install` or omit --build to use prebuilt release.")
+            return 1
+
+        if not prefer_prebuilt and can_build:
+            env = dict(os.environ)
+            env["MENUBAR_APP_DIR"] = str(dest_app)
+            proc = subprocess.run(["/bin/bash", str(build_script)], env=env, check=False)
+            if proc.returncode != 0:
+                _eprint("Local Swift compilation failed.")
+                return proc.returncode
+        else:
+            if not prefer_prebuilt:
+                print(f"Xcode Command Line Tools not detected; fetching prebuilt Universal {APP_NAME}.app from GitHub Releases ...")
+            info = _download_prebuilt_menubar(
+                dest_app=dest_app,
+                version=getattr(args, "version", "latest") or "latest",
+                expected_sha256=getattr(args, "sha256", None),
+                proxy=getattr(args, "proxy", None),
+            )
+            print(f"Installed prebuilt {dest_app} ({info})")
+
+    if getattr(args, "restart", False) and _is_launchd_loaded(LAUNCHD_MENUBAR_LABEL):
+        return cmd_service(argparse.Namespace(action="restart", target="menubar", controller=None, lines=60, clear=False))
+    return 0
+
+
+def _hash_files(paths: List[Path]) -> str:
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(str(p.name).encode("utf-8"))
+        if p.exists():
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    """Safely upgrade mihomo-mac toolkit (and optionally core/UI) with zero downtime to core."""
+    if not (REPO_ROOT / ".git").exists():
+        _eprint(
+            f"{REPO_ROOT} is not a git repository; re-run the installer (`curl -fsSL https://raw.githubusercontent.com/{GITHUB_SELF_REPO}/main/install.sh | bash`) to upgrade."
+        )
+        return 1
+
+    git_bin = shutil.which("git") or "/usr/bin/git"
+    if not Path(git_bin).exists():
+        _eprint("git not found in PATH.")
+        return 1
+
+    def _git(*gargs: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return _run([git_bin, "-C", str(REPO_ROOT), *gargs], timeout=timeout)
+
+    if args.check:
+        fetch = _git("fetch", "--quiet", timeout=30)
+        if fetch.returncode != 0:
+            _eprint(f"git fetch failed: {(fetch.stderr or fetch.stdout).strip()}")
+            return 1
+        head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+        counts = _git("rev-list", "--left-right", "--count", "HEAD...@{u}")
+        if counts.returncode != 0:
+            _eprint(f"Current version: {__version__} ({head}); no upstream tracking branch configured.")
+            return 1
+        parts = counts.stdout.strip().split()
+        ahead = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else 0
+        behind = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        print(f"Installed: {APP_NAME} {__version__} ({head}) at {REPO_ROOT}")
+        if behind == 0:
+            note = f" (local is {ahead} commit(s) ahead)" if ahead else ""
+            print(f"Up to date{note}.")
+        else:
+            print(f"Update available: {behind} new commit(s) upstream:")
+            log_proc = _git("log", "--oneline", "-n", "10", "HEAD..@{u}")
+            if log_proc.stdout.strip():
+                for line in log_proc.stdout.strip().splitlines():
+                    print(f"  {line}")
+            print("Run `byway upgrade` to update safely (zero downtime to core).")
+        return 0
+
+    status_proc = _git("status", "--porcelain")
+    if status_proc.returncode != 0:
+        _eprint(f"git status failed: {(status_proc.stderr or status_proc.stdout).strip()}")
+        return 1
+    if status_proc.stdout.strip():
+        _eprint(
+            f"Refusing to pull: {REPO_ROOT} has uncommitted local changes.\n"
+            "Commit or stash your changes first, then retry `byway upgrade`."
+        )
+        return 1
+
+    menubar_files = [
+        REPO_ROOT / "menubar" / "BywayMenuBar.swift",
+        REPO_ROOT / "menubar" / "MihomoMenuBar.swift",
+        REPO_ROOT / "menubar" / "build_menubar.sh",
+    ]
+    zsh_files = [REPO_ROOT / "shell" / "proxy.zsh"]
+    old_head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    old_mb_hash = _hash_files(menubar_files)
+    old_zsh_hash = _hash_files(zsh_files)
+
+    print(f"Updating {APP_NAME} at {REPO_ROOT} ...")
+    pull = _git("pull", "--ff-only", timeout=60)
+    if pull.returncode != 0:
+        _eprint(f"git pull --ff-only failed:\n{(pull.stderr or pull.stdout).strip()}")
+        return 1
+
+    new_head = _git("rev-parse", "--short", "HEAD").stdout.strip()
+    new_mb_hash = _hash_files(menubar_files)
+    new_zsh_hash = _hash_files(zsh_files)
+
+    if old_head == new_head:
+        print(f"{APP_NAME} toolkit already up to date ({new_head}).")
+    else:
+        print(f"Updated {APP_NAME}: {old_head} -> {new_head}")
+        for rel in ("bin/byway", "bin/mihomoctl", "menubar/build_menubar.sh", "install.sh", "uninstall.sh"):
+            p = REPO_ROOT / rel
+            if p.exists():
+                os.chmod(p, 0o755)
+
+    menubar_app = Path.home() / DEFAULT_MENUBAR_APP_REL
+    legacy_menubar_app = Path.home() / LEGACY_MENUBAR_APP_REL
+    has_any_menubar = menubar_app.exists() or legacy_menubar_app.exists()
+    should_refresh_menubar = not args.no_menubar and (
+        bool(args.rebuild_menubar) or (has_any_menubar and old_mb_hash != new_mb_hash)
+    )
+    if should_refresh_menubar:
+        print(f"\nUpdating {APP_NAME}.app ...")
+        mb_rc = cmd_install_menubar(
+            argparse.Namespace(
+                from_zip=None,
+                sha256=None,
+                build=False,
+                prebuilt=False,
+                version="latest",
+                proxy=args.proxy,
+                dest=str(menubar_app),
+                restart=True,
+            )
+        )
+        if mb_rc != 0:
+            _eprint("Warning: menu bar update failed; core proxy was untouched.")
+
+    if args.core or args.all:
+        print("\nUpdating official Mihomo core binary ...")
+        c_rc = cmd_install_core(
+            argparse.Namespace(version="latest", from_file=None, sha256=None, proxy=args.proxy)
+        )
+        if c_rc != 0:
+            return c_rc
+        if _is_launchd_loaded(LAUNCHD_CORE_LABEL):
+            print("Note: live core was kept running (zero downtime). Run `vpn restart --target core` when convenient to use the new binary.")
+
+    if args.ui or args.all:
+        print("\nUpdating offline MetaCubeXD dashboard ...")
+        u_rc = cmd_install_ui(argparse.Namespace(from_zip=None, url=None, proxy=args.proxy))
+        if u_rc != 0:
+            return u_rc
+
+    if old_zsh_hash != new_zsh_hash:
+        print("\nShell wrapper updated — reload your current terminal with: source ~/.zshrc")
+
+    return 0
 
 
 def cmd_install_ui(args: argparse.Namespace) -> int:
@@ -836,6 +1185,11 @@ def cmd_build(args: argparse.Namespace) -> int:
     print(f"  groups: {', '.join(result['groups'])}")
     print(f"  rule-providers ({len(result['rule_providers'])}): {', '.join(result['rule_providers'])}")
     print(f"  rules: {result['rules_count']}  dns: {'yes' if result['has_dns'] else 'no'}")
+    if result.get("custom_rules_prepend") or result.get("custom_rules_append"):
+        print(
+            f"  custom rules: +{result.get('custom_rules_prepend', 0)} prepend, "
+            f"+{result.get('custom_rules_append', 0)} append"
+        )
     if result.get("used_default_rules") or result.get("used_default_dns"):
         parts = []
         if result.get("used_default_rules"):
@@ -883,7 +1237,7 @@ def cmd_service(args: argparse.Namespace) -> int:
     config_path = cfg_dir / "config.yaml"
     core_log = cfg_dir / "mihomo.log"
     menubar_log = cfg_dir / "menubar.log"
-    menubar_exec = Path.home() / DEFAULT_MENUBAR_APP_REL / "Contents/MacOS/MihomoMenuBar"
+    menubar_exec = _default_menubar_exec()
     core_plist = LAUNCH_AGENTS_DIR / f"{LAUNCHD_CORE_LABEL}.plist"
     menubar_plist = LAUNCH_AGENTS_DIR / f"{LAUNCHD_MENUBAR_LABEL}.plist"
 
@@ -1076,7 +1430,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
             _eprint("No active physical network services detected.")
             return 1
         snap = _snapshot_system_proxy(cfg_dir, sys_proxy, services)
-        _enable_proxy_on_services(services, mixed_port)
+        _enable_proxy_on_services(services, mixed_port, bypass_domains=_effective_bypass_domains(cfg_dir))
         time.sleep(0.1)
         verified = read_system_proxy()
         if not proxy_matches_port(verified, mixed_port):
@@ -1106,6 +1460,313 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 0 if not verified["enabled"] else 1
 
     _eprint(f"Unknown proxy action: {args.action}")
+    return 2
+
+
+VALID_RUNTIME_MODES = ("rule", "global", "direct")
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    """Get or switch Mihomo runtime routing mode (rule / global / direct) via Controller API."""
+    cfg_dir = default_config_dir()
+    _, controller, secret = _runtime_endpoints(cfg_dir, controller_override=args.controller)
+    target = getattr(args, "mode", None)
+    if not target:
+        code, body = _api_request(controller, secret, "GET", "/configs", timeout=5)
+        if code != 200:
+            _eprint(f"API error HTTP {code}: {body.decode('utf-8', errors='replace')}")
+            return 1
+        current = str(json.loads(body.decode("utf-8")).get("mode") or "unknown").lower()
+        print(f"Mode: {current}")
+        return 0
+
+    normalized = target.strip().lower()
+    if normalized not in VALID_RUNTIME_MODES:
+        _eprint(f"Invalid mode {target!r}; expected one of: {', '.join(VALID_RUNTIME_MODES)}")
+        return 2
+    code, body = _api_request(controller, secret, "PATCH", "/configs", payload={"mode": normalized}, timeout=5)
+    if code in (200, 204):
+        print(f"Mode -> {normalized}")
+        return 0
+    _eprint(f"Failed to switch mode (HTTP {code}): {body.decode('utf-8', errors='replace')}")
+    return 1
+
+
+def _validate_rule_syntax(rule: str) -> str:
+    cleaned = rule.strip()
+    parts = [p.strip() for p in cleaned.split(",")]
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ConfigError(
+            f"Invalid Mihomo rule {rule!r}; expected format like 'DOMAIN-SUFFIX,example.com,DIRECT' or 'MATCH,PROXY'"
+        )
+    return cleaned
+
+
+def _apply_and_reload_after_sources_edit(
+    cfg_dir: Path,
+    original_bytes: bytes,
+    no_apply: bool = False,
+) -> Tuple[bool, str]:
+    """Validate/build config.yaml after editing sources.json; roll back on error and hot-reload if core is up."""
+    if no_apply:
+        return True, "Saved sources.json (--no-apply; run `vpn build && vpn reload` when ready)."
+
+    sources_path = cfg_dir / "sources.json"
+    mihomo_bin = default_mihomo_bin()
+    try:
+        build_config(config_dir=cfg_dir, validate=mihomo_bin.exists(), mihomo_bin=mihomo_bin)
+    except Exception as exc:
+        write_private_file(sources_path, original_bytes)
+        return False, f"Build/validation failed (rolled back sources.json): {exc}"
+
+    _, controller, secret = _runtime_endpoints(cfg_dir)
+    config_path = cfg_dir / "config.yaml"
+    try:
+        code, body = _api_request(
+            controller, secret, "PUT", "/configs?force=true", payload={"path": str(config_path)}, timeout=10
+        )
+        if code in (200, 204):
+            return True, f"Built {config_path} and hot-reloaded via {controller}."
+        return True, f"Built {config_path}, but hot-reload returned HTTP {code}: {body.decode('utf-8', errors='replace')}"
+    except Exception:
+        return True, f"Built {config_path} (core offline; changes will apply on next start)."
+
+
+def cmd_rule(args: argparse.Namespace) -> int:
+    """Manage custom rules (rules_prepend / rules_append) and bypass_domains in sources.json."""
+    cfg_dir = default_config_dir()
+    sources = load_sources(cfg_dir)
+    sources_path = cfg_dir / "sources.json"
+    action = args.rule_action
+
+    if action == "list":
+        prepend = sources["rules_prepend"]
+        append = sources["rules_append"]
+        bypass = sources["bypass_domains"]
+        print("=== Custom Rules (sources.json) ===")
+        print(f"Prepend ({len(prepend)}):")
+        if prepend:
+            for idx, r in enumerate(prepend, start=1):
+                print(f"  {idx}. {r}")
+        else:
+            print("  (none)")
+        print(f"Append before MATCH ({len(append)}):")
+        if append:
+            for idx, r in enumerate(append, start=1):
+                print(f"  {idx}. {r}")
+        else:
+            print("  (none)")
+        print(f"Custom Bypass Domains ({len(bypass)}):")
+        if bypass:
+            for idx, d in enumerate(bypass, start=1):
+                print(f"  {idx}. {d}")
+        else:
+            print("  (none; using built-in defaults only)")
+        return 0
+
+    if action == "add":
+        rule = _validate_rule_syntax(args.rule)
+        key = "rules_append" if args.append else "rules_prepend"
+        target_list = list(sources[key])
+        if rule in target_list:
+            print(f"Rule already exists in {key}: {rule}")
+            return 0
+        original_bytes = sources_path.read_bytes()
+        target_list.append(rule)
+        sources[key] = target_list
+        save_sources(cfg_dir, sources)
+        ok, msg = _apply_and_reload_after_sources_edit(cfg_dir, original_bytes, no_apply=args.no_apply)
+        if not ok:
+            _eprint(msg)
+            return 1
+        print(f"Added to {key}: {rule}")
+        print(msg)
+        return 0
+
+    if action == "rm":
+        key = "rules_append" if args.append else "rules_prepend"
+        target_list = list(sources[key])
+        if not target_list:
+            _eprint(f"No rules in {key}.")
+            return 1
+        spec = args.target.strip()
+        removed: Optional[str] = None
+        if spec.isdigit():
+            idx = int(spec) - 1
+            if 0 <= idx < len(target_list):
+                removed = target_list.pop(idx)
+        elif spec in target_list:
+            target_list.remove(spec)
+            removed = spec
+        if removed is None:
+            _eprint(f"Rule not found in {key}: {spec!r}")
+            return 1
+        original_bytes = sources_path.read_bytes()
+        sources[key] = target_list
+        save_sources(cfg_dir, sources)
+        ok, msg = _apply_and_reload_after_sources_edit(cfg_dir, original_bytes, no_apply=args.no_apply)
+        if not ok:
+            _eprint(msg)
+            return 1
+        print(f"Removed from {key}: {removed}")
+        print(msg)
+        return 0
+
+    if action == "bypass":
+        sub_action = args.bypass_action or "list"
+        custom_bypass = list(sources["bypass_domains"])
+        if sub_action == "list":
+            print("Built-in bypass domains:")
+            print("  " + ", ".join(BYPASS_DOMAINS))
+            print("Custom bypass domains:")
+            print("  " + (", ".join(custom_bypass) if custom_bypass else "(none)"))
+            return 0
+        domain = (args.domain or "").strip()
+        if not domain:
+            _eprint("Usage: mihomoctl rule bypass [list|add <domain>|rm <domain>]")
+            return 2
+        if sub_action == "add":
+            if domain in custom_bypass:
+                print(f"Bypass domain already exists: {domain}")
+                return 0
+            custom_bypass.append(domain)
+            sources["bypass_domains"] = custom_bypass
+            save_sources(cfg_dir, sources)
+            print(f"Added custom bypass domain: {domain}")
+            print("Note: run `vpn on` to re-apply updated bypass domains to active network interfaces.")
+            return 0
+        if sub_action == "rm":
+            if domain not in custom_bypass:
+                _eprint(f"Custom bypass domain not found: {domain}")
+                return 1
+            custom_bypass.remove(domain)
+            sources["bypass_domains"] = custom_bypass
+            save_sources(cfg_dir, sources)
+            print(f"Removed custom bypass domain: {domain}")
+            print("Note: run `vpn on` to re-apply updated bypass domains to active network interfaces.")
+            return 0
+        _eprint(f"Unknown bypass action: {sub_action}")
+        return 2
+
+    _eprint(f"Unknown rule action: {action}")
+    return 2
+
+
+def cmd_sub(args: argparse.Namespace) -> int:
+    """Manage subscriptions in sources.json (manual sync only)."""
+    cfg_dir = default_config_dir()
+    sources = load_sources(cfg_dir)
+    subs: List[Dict[str, Any]] = [dict(s) for s in sources["subscriptions"]]
+    action = args.sub_action
+
+    if action == "list":
+        cache_dir = cfg_dir / "sources"
+        print("=== Subscriptions (sources.json) ===")
+        for s in subs:
+            tag = " [primary]" if s.get("primary") else ""
+            name_note = f"  name={s['name_override']}" if s.get("name_override") else ""
+            url_display = s["url"] if args.show_url else redact_url(s["url"])
+            cached = (cache_dir / f"{s['id']}.yaml").exists()
+            cache_tag = "cached" if cached else "not-synced"
+            print(f"- {s['id']}{tag}{name_note}  ({cache_tag})")
+            print(f"  url: {url_display}")
+        return 0
+
+    if action == "add":
+        sub_id = args.id.strip()
+        if not SAFE_ID_RE.match(sub_id):
+            _eprint(f"Invalid subscription id {sub_id!r}; expected {SAFE_ID_RE.pattern}")
+            return 2
+        if any(s["id"] == sub_id for s in subs):
+            _eprint(f"Subscription id already exists: {sub_id!r}")
+            return 1
+        url = args.url.strip()
+        if not url.startswith(("https://", "http://")):
+            _eprint("Subscription URL must start with https:// or http://")
+            return 2
+        if args.primary:
+            for s in subs:
+                s["primary"] = False
+        entry: Dict[str, Any] = {
+            "id": sub_id,
+            "url": url,
+            "primary": bool(args.primary),
+        }
+        if args.name:
+            entry["name_override"] = args.name.strip()
+        if args.insecure_tls:
+            entry["insecure_tls"] = True
+        if args.ca_file:
+            entry["ca_file"] = args.ca_file
+        subs.append(entry)
+        sources["subscriptions"] = subs
+        save_sources(cfg_dir, sources)
+        print(f"Added subscription {sub_id!r} ({redact_url(url)}).")
+        print("Next: run `vpn sync && vpn build && vpn reload` to pull and activate it.")
+        return 0
+
+    if action == "rm":
+        sub_id = args.id.strip()
+        target = next((s for s in subs if s["id"] == sub_id), None)
+        if target is None:
+            _eprint(f"Subscription not found: {sub_id!r}")
+            return 1
+        if len(subs) == 1:
+            _eprint("Cannot remove the only remaining subscription.")
+            return 1
+        if target.get("primary"):
+            _eprint(
+                f"Subscription {sub_id!r} is currently primary. "
+                "Run `mihomoctl sub set-primary <other-id>` first."
+            )
+            return 1
+        sources["subscriptions"] = [s for s in subs if s["id"] != sub_id]
+        save_sources(cfg_dir, sources)
+        cache_path = cfg_dir / "sources" / f"{sub_id}.yaml"
+        if not args.keep_cache and cache_path.exists():
+            try:
+                cache_path.unlink()
+            except OSError:
+                pass
+        print(f"Removed subscription {sub_id!r}.")
+        print("Next: run `vpn build && vpn reload` to update active config.")
+        return 0
+
+    if action == "set-primary":
+        sub_id = args.id.strip()
+        if not any(s["id"] == sub_id for s in subs):
+            _eprint(f"Subscription not found: {sub_id!r}")
+            return 1
+        for s in subs:
+            s["primary"] = s["id"] == sub_id
+        sources["subscriptions"] = subs
+        save_sources(cfg_dir, sources)
+        print(f"Primary subscription -> {sub_id!r}")
+        print("Next: run `vpn build && vpn reload` to apply baseline rules/DNS from the new primary.")
+        return 0
+
+    if action == "rename":
+        sub_id = args.id.strip()
+        target = next((s for s in subs if s["id"] == sub_id), None)
+        if target is None:
+            _eprint(f"Subscription not found: {sub_id!r}")
+            return 1
+        if args.clear:
+            target.pop("name_override", None)
+            msg = f"Cleared name_override for {sub_id!r}."
+        else:
+            if not args.name or not args.name.strip():
+                _eprint("Provide a new name_override or pass --clear.")
+                return 2
+            target["name_override"] = args.name.strip()
+            msg = f"Set name_override for {sub_id!r} -> {target['name_override']!r}."
+        sources["subscriptions"] = subs
+        save_sources(cfg_dir, sources)
+        print(msg)
+        print("Next: run `vpn build && vpn reload` to apply node renaming.")
+        return 0
+
+    _eprint(f"Unknown sub action: {action}")
     return 2
 
 
@@ -1168,6 +1829,7 @@ def _collect_status(
     sys_proxy = read_system_proxy()
     api_ok = False
     version = None
+    mode = None
     proxy_now = None
     final_now = None
     try:
@@ -1175,6 +1837,9 @@ def _collect_status(
         if code == 200:
             api_ok = True
             version = json.loads(body.decode("utf-8")).get("version")
+            ccode, cbody = _api_request(controller, secret, "GET", "/configs", timeout=2)
+            if ccode == 200:
+                mode = str(json.loads(cbody.decode("utf-8")).get("mode") or "").lower() or None
             pcode, pbody = _api_request(controller, secret, "GET", "/proxies", timeout=2)
             if pcode == 200:
                 proxies = json.loads(pbody.decode("utf-8")).get("proxies", {})
@@ -1188,6 +1853,7 @@ def _collect_status(
         "controller": controller,
         "core_running": api_ok,
         "core_version": version,
+        "mode": mode,
         "port_reachable": is_tcp_reachable("127.0.0.1", mixed_port, timeout=0.4),
         "launchd_core": _is_launchd_loaded(LAUNCHD_CORE_LABEL),
         "launchd_menubar": _is_launchd_loaded(LAUNCHD_MENUBAR_LABEL),
@@ -1216,7 +1882,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("System proxy: OFF (direct)")
     if st["core_running"]:
-        print(f"Selection: {GROUP_PROXY}={st['proxy_now']}  {GROUP_FINAL}={st['final_now']}")
+        mode_part = f"Mode: {st['mode']}  " if st.get("mode") else ""
+        print(f"{mode_part}Selection: {GROUP_PROXY}={st['proxy_now']}  {GROUP_FINAL}={st['final_now']}")
     usage_items = _ordered_usage_items(st.get("usage") or {})
     if usage_items:
         parts = [f"{it.get('label') or it.get('id')}: {format_usage_summary(it)}" for it in usage_items]
@@ -1236,7 +1903,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     mihomo_bin = default_mihomo_bin()
     issues = 0
 
-    print("=== Mihomo Doctor ===")
+    print(f"=== {APP_NAME} Doctor ===")
     if mihomo_bin.exists():
         proc = _run([str(mihomo_bin), "-v"], timeout=5)
         ver = (proc.stdout or proc.stderr).strip().splitlines()[0] if proc.returncode == 0 else "error"
@@ -1326,7 +1993,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_rescue(_args: argparse.Namespace) -> int:
     """Emergency fallback: unload com.user.mihomo* agents and clear all system proxies."""
-    print("=== Mihomo Rescue ===")
+    print(f"=== {APP_NAME} Rescue ===")
     for label in (LAUNCHD_MENUBAR_LABEL, LAUNCHD_CORE_LABEL):
         try:
             _bootout_if_loaded(label)
@@ -1435,7 +2102,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     ensure_private_dir(cfg_dir)
     sources_path = cfg_dir / "sources.json"
 
-    print("=== mihomo-mac Setup Wizard ===")
+    print(f"=== {APP_NAME} Setup Wizard ===")
     print(f"Config directory: {cfg_dir} (0700)")
 
     write_sources = True
@@ -1559,18 +2226,34 @@ def cmd_init(args: argparse.Namespace) -> int:
         if rc != 0:
             return rc
 
-    menubar_script = REPO_ROOT / "menubar" / "build_menubar.sh"
-    if not args.skip_menubar and menubar_script.exists() and Path("/usr/bin/swiftc").exists():
-        build_mb = True if args.non_interactive else _prompt_yes_no("\nBuild native Swift menu bar app (~/Applications/MihomoMenuBar.app)?", default=True)
-        if build_mb:
-            proc = subprocess.run(["/bin/bash", str(menubar_script)], check=False)
-            if proc.returncode != 0:
-                _eprint("Warning: menu bar build failed; you can retry later with `bash menubar/build_menubar.sh`.")
+    if not args.skip_menubar:
+        can_build = (REPO_ROOT / "menubar" / "build_menubar.sh").exists() and _has_working_swiftc()
+        prompt_text = (
+            f"\nBuild native Swift menu bar app (~/Applications/{APP_NAME}.app)?"
+            if can_build
+            else f"\nInstall prebuilt Universal menu bar app from GitHub Releases (~/Applications/{APP_NAME}.app)?"
+        )
+        install_mb = True if args.non_interactive else _prompt_yes_no(prompt_text, default=True)
+        if install_mb:
+            mb_rc = cmd_install_menubar(
+                argparse.Namespace(
+                    from_zip=None,
+                    sha256=None,
+                    build=False,
+                    prebuilt=not can_build,
+                    version="latest",
+                    proxy=args.proxy,
+                    dest=None,
+                    restart=False,
+                )
+            )
+            if mb_rc != 0:
+                _eprint("Warning: menu bar installation failed; you can retry later with `byway install-menubar`.")
 
     if not args.skip_service and (cfg_dir / "config.yaml").exists() and mihomo_bin.exists():
         do_svc = False if args.non_interactive else _prompt_yes_no("\nInstall and start background LaunchAgents now?", default=True)
         if do_svc:
-            menubar_exec = Path.home() / DEFAULT_MENUBAR_APP_REL / "Contents/MacOS/MihomoMenuBar"
+            menubar_exec = _default_menubar_exec()
             target = "all" if menubar_exec.exists() else "core"
             rc = cmd_service(argparse.Namespace(action="install", target=target, controller=None, lines=60, clear=False))
             if rc == 0:
@@ -1579,13 +2262,19 @@ def cmd_init(args: argparse.Namespace) -> int:
     print("\nSetup complete! Next steps:")
     print("  1. Reload your shell: source ~/.zshrc")
     print("  2. Turn off System Proxy in any existing proxy GUI (if running)")
-    print("  3. Enable proxy: vpn on && vpn doctor")
-    print("  4. Open MetaCubeXD panel: vpn ui  (secret will be copied to clipboard automatically)")
+    print("  3. Enable proxy: byway on && byway doctor  (alias: vpn on)")
+    print("  4. Open MetaCubeXD panel: byway ui  (secret will be copied to clipboard automatically)")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="mihomoctl", description="Local macOS Mihomo controller")
+    prog_name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "byway"
+    if prog_name not in ("byway", "mihomoctl"):
+        prog_name = "byway"
+    parser = argparse.ArgumentParser(
+        prog=prog_name,
+        description=f"{APP_NAME} — Fast, silent, native proxy routing for macOS (powered by Mihomo)",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1620,6 +2309,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--proxy", help="Optional HTTP(S) proxy URL for download")
     p_ui.set_defaults(func=cmd_install_ui)
 
+    p_mb = sub.add_parser("install-menubar", help="Build or download Universal Byway.app")
+    p_mb.add_argument("--from-zip", help="Install from local Byway-universal.zip archive")
+    p_mb.add_argument("--sha256", help="Expected SHA256 digest for archive verification")
+    p_mb.add_argument("--build", action="store_true", help="Force compiling locally from Swift source")
+    p_mb.add_argument("--prebuilt", action="store_true", help="Download prebuilt Universal app from GitHub Releases")
+    p_mb.add_argument("--version", default="latest", help="Release tag or 'latest' when using --prebuilt")
+    p_mb.add_argument("--proxy", help="Optional HTTP(S) proxy URL for download")
+    p_mb.add_argument("--dest", help="Custom destination .app path")
+    p_mb.add_argument("--restart", action="store_true", help="Restart com.user.mihomo-menubar LaunchAgent if loaded")
+    p_mb.set_defaults(func=cmd_install_menubar)
+
+    p_upg = sub.add_parser("upgrade", help="Safely upgrade Byway (and optionally core/UI)")
+    p_upg.add_argument("--check", action="store_true", help="Only check for upstream updates without modifying files")
+    p_upg.add_argument("--core", action="store_true", help="Also download latest official mihomo core binary")
+    p_upg.add_argument("--ui", action="store_true", help="Also update offline MetaCubeXD dashboard")
+    p_upg.add_argument("--all", action="store_true", help="Upgrade Byway, core binary, and offline UI")
+    p_upg.add_argument("--no-menubar", action="store_true", help="Skip rebuilding/restarting Byway.app")
+    p_upg.add_argument("--rebuild-menubar", action="store_true", help="Force rebuilding/reinstalling Byway.app")
+    p_upg.add_argument("--proxy", help="Optional HTTP(S) proxy URL for downloads")
+    p_upg.set_defaults(func=cmd_upgrade)
+
     p_sync = sub.add_parser("sync", help="Fetch subscriptions from sources.json into local cache")
     p_sync.add_argument("--timeout", type=int, default=20)
     p_sync.set_defaults(func=cmd_sync)
@@ -1652,6 +2362,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument("--port", type=int, help="Override expected mixed-port")
     p_proxy.add_argument("--controller", help="Override expected controller host:port")
     p_proxy.set_defaults(func=cmd_proxy)
+
+    p_mode = sub.add_parser("mode", help="Show or switch routing mode (rule / global / direct)")
+    p_mode.add_argument("mode", nargs="?", choices=list(VALID_RUNTIME_MODES), help="Target routing mode")
+    p_mode.add_argument("--controller", help="Override controller host:port")
+    p_mode.set_defaults(func=cmd_mode)
+
+    p_rule = sub.add_parser("rule", help="Manage custom rules and bypass domains in sources.json")
+    rule_sub = p_rule.add_subparsers(dest="rule_action", required=True)
+    p_rule_list = rule_sub.add_parser("list", help="List custom rules and bypass domains")
+    p_rule_list.set_defaults(func=cmd_rule)
+
+    p_rule_add = rule_sub.add_parser("add", help="Add a custom Mihomo rule (prepended by default)")
+    p_rule_add.add_argument("rule", help="Rule string, e.g. 'DOMAIN-SUFFIX,openai.com,PROXY'")
+    p_rule_add.add_argument("--append", action="store_true", help="Insert before MATCH instead of prepending")
+    p_rule_add.add_argument("--no-apply", action="store_true", help="Only edit sources.json; skip build & reload")
+    p_rule_add.set_defaults(func=cmd_rule)
+
+    p_rule_rm = rule_sub.add_parser("rm", help="Remove a custom rule by exact text or 1-based index")
+    p_rule_rm.add_argument("target", help="Exact rule string or 1-based index from `rule list`")
+    p_rule_rm.add_argument("--append", action="store_true", help="Remove from rules_append instead of rules_prepend")
+    p_rule_rm.add_argument("--no-apply", action="store_true", help="Only edit sources.json; skip build & reload")
+    p_rule_rm.set_defaults(func=cmd_rule)
+
+    p_rule_bypass = rule_sub.add_parser("bypass", help="Manage custom macOS system proxy bypass domains")
+    p_rule_bypass.add_argument("bypass_action", nargs="?", default="list", choices=["list", "add", "rm"])
+    p_rule_bypass.add_argument("domain", nargs="?", help="Domain or CIDR to add/remove")
+    p_rule_bypass.set_defaults(func=cmd_rule)
+
+    p_sub = sub.add_parser("sub", help="Manage subscriptions in sources.json")
+    sub_sub = p_sub.add_subparsers(dest="sub_action", required=True)
+    p_sub_list = sub_sub.add_parser("list", help="List configured subscriptions")
+    p_sub_list.add_argument("--show-url", action="store_true", help="Show full unredacted subscription URLs")
+    p_sub_list.set_defaults(func=cmd_sub)
+
+    p_sub_add = sub_sub.add_parser("add", help="Add a subscription to sources.json")
+    p_sub_add.add_argument("id", help="Short unique subscription ID (letters/digits/.-_)")
+    p_sub_add.add_argument("url", help="Clash/Mihomo YAML subscription URL")
+    p_sub_add.add_argument("--name", help="Optional node name override / prefix")
+    p_sub_add.add_argument("--primary", action="store_true", help="Mark as the primary subscription")
+    p_sub_add.add_argument("--insecure-tls", action="store_true", help="Skip TLS verification for this URL")
+    p_sub_add.add_argument("--ca-file", help="Custom CA bundle path for this URL")
+    p_sub_add.set_defaults(func=cmd_sub)
+
+    p_sub_rm = sub_sub.add_parser("rm", help="Remove a non-primary subscription from sources.json")
+    p_sub_rm.add_argument("id", help="Subscription ID to remove")
+    p_sub_rm.add_argument("--keep-cache", action="store_true", help="Keep cached sources/<id>.yaml")
+    p_sub_rm.set_defaults(func=cmd_sub)
+
+    p_sub_pri = sub_sub.add_parser("set-primary", help="Switch which subscription provides baseline rules & DNS")
+    p_sub_pri.add_argument("id", help="Subscription ID to mark primary")
+    p_sub_pri.set_defaults(func=cmd_sub)
+
+    p_sub_ren = sub_sub.add_parser("rename", help="Update or clear a subscription's name_override")
+    p_sub_ren.add_argument("id", help="Subscription ID")
+    p_sub_ren.add_argument("name", nargs="?", help="New name_override")
+    p_sub_ren.add_argument("--clear", action="store_true", help="Remove name_override")
+    p_sub_ren.set_defaults(func=cmd_sub)
 
     p_grp = sub.add_parser("group", help="Inspect or switch proxy groups")
     p_grp.add_argument("action", choices=["list", "select"])

@@ -3,26 +3,47 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  macos-test-and-build:
-    runs-on: macos-15
+  unit-tests-and-lint:
+    name: Python Unit Tests & Shell Lint (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install zsh and ruby (for YAML 1.2 fallback & zsh lint)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh ruby
 
       - name: Run Python unit tests (zero third-party Python dependencies)
         run: |
           python3 --version
           python3 -m unittest discover -s tests -v
 
-      - name: Check CLI entry point
+      - name: Check CLI entry points
         run: |
-          chmod +x bin/mihomoctl
+          chmod +x bin/byway bin/mihomoctl
+          ./bin/byway --version
+          ./bin/byway --help
           ./bin/mihomoctl --version
-          ./bin/mihomoctl --help
 
       - name: Lint shell scripts
         run: |
@@ -31,10 +52,23 @@ jobs:
           bash -n menubar/build_menubar.sh
           zsh -n shell/proxy.zsh
 
+  macos-menubar-build:
+    name: macOS Universal Byway.app Build & Tests
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Python unit tests on macOS
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
+
       - name: Build Universal Swift Menu Bar App (arm64 + x86_64)
         run: |
-          MENUBAR_ARCH=universal MENUBAR_APP_DIR="$RUNNER_TEMP/MihomoMenuBar.app" bash menubar/build_menubar.sh
-          ARCHS="$(lipo -archs "$RUNNER_TEMP/MihomoMenuBar.app/Contents/MacOS/MihomoMenuBar")"
+          MENUBAR_ARCH=universal MENUBAR_APP_DIR="$RUNNER_TEMP/Byway.app" bash menubar/build_menubar.sh
+          ARCHS="$(lipo -archs "$RUNNER_TEMP/Byway.app/Contents/MacOS/Byway")"
           echo "Built architectures: $ARCHS"
           echo "$ARCHS" | grep -q "arm64"
           echo "$ARCHS" | grep -q "x86_64"

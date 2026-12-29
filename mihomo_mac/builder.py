@@ -21,6 +21,7 @@ from . import (
     GROUP_FINAL,
     GROUP_PROXY,
     GROUP_URL_TEST,
+    LEGACY_CONFIG_DIR_NAME,
     RESERVED_PROXY_NAMES,
 )
 
@@ -87,10 +88,16 @@ class ConfigError(ValueError):
 
 
 def default_config_dir() -> Path:
-    env_dir = os.environ.get("MIHOMO_CONFIG_DIR")
+    env_dir = os.environ.get("BYWAY_CONFIG_DIR") or os.environ.get("MIHOMO_CONFIG_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    return Path.home() / DEFAULT_CONFIG_DIR_NAME
+    primary = Path.home() / DEFAULT_CONFIG_DIR_NAME
+    if primary.exists():
+        return primary
+    legacy = Path.home() / LEGACY_CONFIG_DIR_NAME
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def default_mihomo_bin() -> Path:
@@ -242,16 +249,22 @@ def load_yaml_document(raw_text: str, source_id: str) -> Any:
     return _parse_yaml_with_ruby(stripped, source_id)
 
 
-def load_sources(config_dir: Path) -> Dict[str, Any]:
-    """Load and validate sources.json."""
-    sources_path = config_dir / "sources.json"
-    if not sources_path.exists():
-        raise ConfigError(f"Missing sources file: {sources_path}")
-    try:
-        data = json.loads(sources_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ConfigError(f"Invalid JSON in {sources_path}: {exc}") from exc
+def _validate_str_list(data: Dict[str, Any], key: str) -> List[str]:
+    val = data.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ConfigError(f"{key} must be a list of non-empty strings")
+    cleaned: List[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{key}[{idx}] must be a non-empty string")
+        cleaned.append(item.strip())
+    return cleaned
 
+
+def validate_sources(data: Any) -> Dict[str, Any]:
+    """Validate a parsed sources.json dict and return normalized structure."""
     if not isinstance(data, dict):
         raise ConfigError("sources.json root must be a JSON object")
 
@@ -306,13 +319,54 @@ def load_sources(config_dir: Path) -> Dict[str, Any]:
     if not isinstance(proxy_providers, dict):
         raise ConfigError("proxy_providers must be a JSON object")
 
-    return {
+    rules_prepend = _validate_str_list(data, "rules_prepend")
+    rules_append = _validate_str_list(data, "rules_append")
+    bypass_domains = _validate_str_list(data, "bypass_domains")
+
+    result: Dict[str, Any] = {
         "mixed_port": mixed_port,
         "controller": controller,
         "log_level": log_level,
         "subscriptions": subs,
         "proxy_providers": proxy_providers,
+        "rules_prepend": rules_prepend,
+        "rules_append": rules_append,
+        "bypass_domains": bypass_domains,
     }
+    return result
+
+
+def load_sources(config_dir: Path) -> Dict[str, Any]:
+    """Load and validate sources.json."""
+    sources_path = config_dir / "sources.json"
+    if not sources_path.exists():
+        raise ConfigError(f"Missing sources file: {sources_path}")
+    try:
+        data = json.loads(sources_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Invalid JSON in {sources_path}: {exc}") from exc
+    return validate_sources(data)
+
+
+def save_sources(config_dir: Path, data: Dict[str, Any]) -> Path:
+    """Validate and atomically write sources.json with mode 0600."""
+    normalized = validate_sources(data)
+    payload: Dict[str, Any] = {
+        "mixed_port": normalized["mixed_port"],
+        "controller": normalized["controller"],
+        "log_level": normalized["log_level"],
+        "subscriptions": normalized["subscriptions"],
+        "proxy_providers": normalized["proxy_providers"],
+    }
+    if normalized["rules_prepend"]:
+        payload["rules_prepend"] = normalized["rules_prepend"]
+    if normalized["rules_append"]:
+        payload["rules_append"] = normalized["rules_append"]
+    if normalized["bypass_domains"]:
+        payload["bypass_domains"] = normalized["bypass_domains"]
+    sources_path = config_dir / "sources.json"
+    write_private_file(sources_path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return sources_path
 
 
 def parse_subscription_content(raw_text: str, source_id: str) -> Dict[str, Any]:
@@ -532,9 +586,30 @@ def merge_subscriptions(
 
     primary_rules = primary_doc.get("rules")
     if isinstance(primary_rules, list) and primary_rules:
-        config["rules"] = list(primary_rules)
+        base_rules = list(primary_rules)
     else:
-        config["rules"] = list(DEFAULT_FALLBACK_RULES)
+        base_rules = list(DEFAULT_FALLBACK_RULES)
+
+    prepend_rules = [r.strip() for r in (sources.get("rules_prepend") or []) if isinstance(r, str) and r.strip()]
+    append_rules = [r.strip() for r in (sources.get("rules_append") or []) if isinstance(r, str) and r.strip()]
+
+    if append_rules:
+        match_idx = next(
+            (
+                i
+                for i, rule in enumerate(base_rules)
+                if isinstance(rule, str) and rule.strip().upper().startswith("MATCH,")
+            ),
+            None,
+        )
+        if match_idx is not None:
+            combined_rules = prepend_rules + base_rules[:match_idx] + append_rules + base_rules[match_idx:]
+        else:
+            combined_rules = prepend_rules + base_rules + append_rules
+    else:
+        combined_rules = prepend_rules + base_rules
+
+    config["rules"] = combined_rules
 
     return config
 
@@ -644,6 +719,8 @@ def build_config(
         "groups": [g["name"] for g in merged["proxy-groups"]],
         "rule_providers": sorted((merged.get("rule-providers") or {}).keys()),
         "rules_count": len(merged.get("rules") or []),
+        "custom_rules_prepend": len(sources.get("rules_prepend") or []),
+        "custom_rules_append": len(sources.get("rules_append") or []),
         "has_dns": "dns" in merged,
         "used_default_rules": used_default_rules,
         "used_default_dns": used_default_dns,

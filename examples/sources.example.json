@@ -16,5 +16,13 @@
       "name_override": "US-Ohio"
     }
   ],
-  "proxy_providers": {}
+  "proxy_providers": {},
+  "rules_prepend": [
+    "DOMAIN-SUFFIX,openai.com,PROXY",
+    "DOMAIN-SUFFIX,company.internal,DIRECT"
+  ],
+  "rules_append": [],
+  "bypass_domains": [
+    "*.company.internal"
+  ]
 }

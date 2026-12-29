@@ -7,6 +7,8 @@ config.yaml
 *.yml
 !.github/workflows/*.yml
 !.github/workflows/*.yaml
+!.github/ISSUE_TEMPLATE/*.yml
+!.github/ISSUE_TEMPLATE/*.yaml
 last-system-proxy.json
 usage.json
 ui/

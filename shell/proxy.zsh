@@ -1,15 +1,23 @@
-# shell/proxy.zsh - macOS Mihomo shell integration
+# shell/proxy.zsh - Byway macOS shell integration (powered by Mihomo)
 # Source from ~/.zshrc (automatically added by install.sh):
-#   source /path/to/mihomo-mac/shell/proxy.zsh
+#   source /path/to/byway/shell/proxy.zsh
 
-_MIHOMO_NO_PROXY="localhost,127.0.0.1,::1,.local,.lan,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,captive.apple.com"
-_MIHOMO_CTL="${MIHOMO_CTL:-$HOME/.local/bin/mihomoctl}"
+_BYWAY_NO_PROXY="localhost,127.0.0.1,::1,.local,.lan,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,captive.apple.com"
+if [[ -n "${BYWAY_CTL:-}" ]]; then
+    _BYWAY_CTL="$BYWAY_CTL"
+elif [[ -n "${MIHOMO_CTL:-}" ]]; then
+    _BYWAY_CTL="$MIHOMO_CTL"
+elif [[ -x "$HOME/.local/bin/byway" ]]; then
+    _BYWAY_CTL="$HOME/.local/bin/byway"
+else
+    _BYWAY_CTL="$HOME/.local/bin/mihomoctl"
+fi
 
-_mihomo_clear_env() {
+_byway_clear_env() {
     unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
 }
 
-_mihomo_set_env() {
+_byway_set_env() {
     local host="${1:-127.0.0.1}"
     local port="$2"
     local http_url="http://${host}:${port}"
@@ -20,14 +28,14 @@ _mihomo_set_env() {
     export HTTP_PROXY="$http_url"
     export HTTPS_PROXY="$http_url"
     export ALL_PROXY="$socks_url"
-    export no_proxy="$_MIHOMO_NO_PROXY"
-    export NO_PROXY="$_MIHOMO_NO_PROXY"
+    export no_proxy="$_BYWAY_NO_PROXY"
+    export NO_PROXY="$_BYWAY_NO_PROXY"
 }
 
-_mihomo_sync_env() {
+_byway_sync_env() {
     local proxy_info http_en https_en socks_en host port
     proxy_info="$(/usr/sbin/scutil --proxy 2>/dev/null)" || {
-        _mihomo_clear_env
+        _byway_clear_env
         return 0
     }
     http_en="$(printf '%s\n' "$proxy_info" | /usr/bin/awk '/^  HTTPEnable :/{print $3; exit}')"
@@ -44,19 +52,22 @@ _mihomo_sync_env() {
         host="$(printf '%s\n' "$proxy_info" | /usr/bin/awk '/^  SOCKSProxy :/{print $3; exit}')"
         port="$(printf '%s\n' "$proxy_info" | /usr/bin/awk '/^  SOCKSPort :/{print $3; exit}')"
     else
-        _mihomo_clear_env
+        _byway_clear_env
         return 0
     fi
 
     if [[ -n "$host" && -n "$port" ]] && /usr/bin/nc -z -G 1 "$host" "$port" >/dev/null 2>&1; then
-        _mihomo_set_env "$host" "$port"
+        _byway_set_env "$host" "$port"
     else
-        _mihomo_clear_env
+        _byway_clear_env
     fi
 }
 
-_mihomo_configured_port() {
-    local cfg="$HOME/.config/mihomo/sources.json"
+_byway_configured_port() {
+    local cfg="$HOME/.config/byway/sources.json"
+    if [[ ! -f "$cfg" ]]; then
+        cfg="$HOME/.config/mihomo/sources.json"
+    fi
     if [[ -f "$cfg" ]]; then
         /usr/bin/awk -F'[:, ]+' '/"mixed_port"/{print $3; exit}' "$cfg"
     else
@@ -64,24 +75,24 @@ _mihomo_configured_port() {
     fi
 }
 
-vpn() {
+byway() {
     local cmd="${1:-status}"
     shift 2>/dev/null || true
     case "$cmd" in
         on)
-            "$_MIHOMO_CTL" proxy on "$@" && _mihomo_sync_env
+            "$_BYWAY_CTL" proxy on "$@" && _byway_sync_env
             ;;
         off)
-            "$_MIHOMO_CTL" proxy off "$@" && _mihomo_clear_env
+            "$_BYWAY_CTL" proxy off "$@" && _byway_clear_env
             ;;
         env)
             local sub="${1:-status}"
             shift 2>/dev/null || true
             case "$sub" in
                 on)
-                    local port="${1:-$(_mihomo_configured_port)}"
+                    local port="${1:-$(_byway_configured_port)}"
                     if /usr/bin/nc -z -G 1 127.0.0.1 "$port" >/dev/null 2>&1; then
-                        _mihomo_set_env "127.0.0.1" "$port"
+                        _byway_set_env "127.0.0.1" "$port"
                         echo "Shell proxy enabled -> 127.0.0.1:${port}"
                     else
                         echo "Port 127.0.0.1:${port} is not reachable; shell proxy not enabled." >&2
@@ -89,7 +100,7 @@ vpn() {
                     fi
                     ;;
                 off)
-                    _mihomo_clear_env
+                    _byway_clear_env
                     echo "Shell proxy cleared for this terminal."
                     ;;
                 status)
@@ -103,29 +114,34 @@ vpn() {
                     fi
                     ;;
                 *)
-                    echo "Usage: vpn env [on [port]|off|status]" >&2
+                    echo "Usage: byway env [on [port]|off|status]" >&2
                     return 2
                     ;;
             esac
             ;;
         ui)
-            "$_MIHOMO_CTL" ui "$@"
+            "$_BYWAY_CTL" ui "$@"
             ;;
         rescue)
-            "$_MIHOMO_CTL" rescue "$@"
-            _mihomo_clear_env
+            "$_BYWAY_CTL" rescue "$@"
+            _byway_clear_env
             ;;
-        init|sync|build|doctor|status|usage|group|delay)
-            "$_MIHOMO_CTL" "$cmd" "$@"
+        init|sync|build|doctor|status|usage|mode|rule|sub|group|delay|upgrade|install-menubar)
+            "$_BYWAY_CTL" "$cmd" "$@"
             ;;
         restart|reload|start|stop|logs|install)
-            "$_MIHOMO_CTL" service "$cmd" "$@"
+            "$_BYWAY_CTL" service "$cmd" "$@"
             ;;
         *)
-            "$_MIHOMO_CTL" "$cmd" "$@"
+            "$_BYWAY_CTL" "$cmd" "$@"
             ;;
     esac
 }
 
+# Backward-compatible shortcut alias.
+vpn() {
+    byway "$@"
+}
+
 # Sync current shell environment automatically on terminal startup.
-_mihomo_sync_env
+_byway_sync_env

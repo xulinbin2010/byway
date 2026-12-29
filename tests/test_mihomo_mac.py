@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import io
 import json
 import os
 import socket
 import stat
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -26,12 +30,19 @@ from mihomo_mac.builder import (
     write_private_file,
 )
 from mihomo_mac.cli import (
+    _effective_bypass_domains,
+    _safe_extract_menubar_zip,
     cmd_init,
+    cmd_install_menubar,
+    cmd_mode,
     cmd_proxy,
     cmd_rescue,
+    cmd_rule,
     cmd_service,
+    cmd_sub,
     cmd_sync,
     cmd_ui,
+    cmd_upgrade,
     cmd_usage,
     discover_active_network_services,
     format_bytes,
@@ -557,6 +568,231 @@ Tailscale
             rc = cmd_service(args)
         self.assertEqual(rc, 0)
         self.assertEqual(events, [("disable", ["Wi-Fi"]), ("bootout", "com.user.mihomo")])
+
+
+class TestPhase1RulesSubsMode(unittest.TestCase):
+    def test_custom_rules_prepend_and_append_before_match(self) -> None:
+        sources = _sample_sources()
+        sources["rules_prepend"] = ["DOMAIN-SUFFIX,openai.com,PROXY"]
+        sources["rules_append"] = ["DOMAIN-SUFFIX,corp.example,DIRECT"]
+        docs = {
+            "primary-node": _sample_doc(
+                "orig-a",
+                rules=["DOMAIN-SUFFIX,github.com,PROXY", "MATCH,FINAL"],
+                with_dns=True,
+            ),
+            "backup-node": _sample_doc("orig-b"),
+        }
+        merged = merge_subscriptions(sources, docs, secret="sec")
+        self.assertEqual(
+            merged["rules"],
+            [
+                "DOMAIN-SUFFIX,openai.com,PROXY",
+                "DOMAIN-SUFFIX,github.com,PROXY",
+                "DOMAIN-SUFFIX,corp.example,DIRECT",
+                "MATCH,FINAL",
+            ],
+        )
+
+    def test_rule_add_rm_and_rollback_on_validation_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td)
+            write_private_file(cfg_dir / "sources.json", json.dumps(_sample_sources()).encode("utf-8"))
+            write_private_file(cfg_dir / "sources/primary-node.yaml", json.dumps(_sample_doc("a", with_dns=True)).encode("utf-8"))
+            write_private_file(cfg_dir / "sources/backup-node.yaml", json.dumps(_sample_doc("b")).encode("utf-8"))
+
+            with (
+                mock.patch.dict(os.environ, {"MIHOMO_CONFIG_DIR": str(cfg_dir), "MIHOMO_BIN": str(cfg_dir / "no-bin")}),
+                mock.patch("mihomo_mac.cli._api_request", return_value=(204, b"")),
+            ):
+                rc = cmd_rule(mock.Mock(rule_action="add", rule="DOMAIN-SUFFIX,openai.com,PROXY", append=False, no_apply=False))
+                self.assertEqual(rc, 0)
+                loaded = load_sources(cfg_dir)
+                self.assertEqual(loaded["rules_prepend"], ["DOMAIN-SUFFIX,openai.com,PROXY"])
+                built = json.loads((cfg_dir / "config.yaml").read_text(encoding="utf-8"))
+                self.assertEqual(built["rules"][0], "DOMAIN-SUFFIX,openai.com,PROXY")
+
+                # Rollback when build_config fails validation
+                with mock.patch("mihomo_mac.cli.build_config", side_effect=ConfigError("bad rule syntax")):
+                    rc_bad = cmd_rule(mock.Mock(rule_action="add", rule="BADTYPE,foo,DIRECT", append=False, no_apply=False))
+                self.assertEqual(rc_bad, 1)
+                self.assertEqual(load_sources(cfg_dir)["rules_prepend"], ["DOMAIN-SUFFIX,openai.com,PROXY"])
+
+                # Remove by 1-based index
+                rc_rm = cmd_rule(mock.Mock(rule_action="rm", target="1", append=False, no_apply=True))
+                self.assertEqual(rc_rm, 0)
+                self.assertEqual(load_sources(cfg_dir)["rules_prepend"], [])
+
+                # Custom bypass domains merged with defaults
+                self.assertEqual(cmd_rule(mock.Mock(rule_action="bypass", bypass_action="add", domain="*.corp.internal")), 0)
+                effective = _effective_bypass_domains(cfg_dir)
+                self.assertIn("*.corp.internal", effective)
+                self.assertIn("localhost", effective)
+                self.assertEqual(cmd_rule(mock.Mock(rule_action="bypass", bypass_action="rm", domain="*.corp.internal")), 0)
+                self.assertNotIn("*.corp.internal", _effective_bypass_domains(cfg_dir))
+
+    def test_sub_management_add_primary_rename_rm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td)
+            write_private_file(cfg_dir / "sources.json", json.dumps(_sample_sources()).encode("utf-8"))
+            write_private_file(cfg_dir / "sources/backup-node.yaml", b"proxies: []\n")
+
+            with mock.patch.dict(os.environ, {"MIHOMO_CONFIG_DIR": str(cfg_dir)}):
+                rc_add = cmd_sub(
+                    argparse.Namespace(
+                        sub_action="add",
+                        id="sg-node",
+                        url="https://example.net/secret/sg.yaml",
+                        name="SG-1",
+                        primary=False,
+                        insecure_tls=False,
+                        ca_file=None,
+                    )
+                )
+                self.assertEqual(rc_add, 0)
+                self.assertEqual(len(load_sources(cfg_dir)["subscriptions"]), 3)
+
+                # Cannot remove current primary
+                rc_rm_pri = cmd_sub(argparse.Namespace(sub_action="rm", id="primary-node", keep_cache=False))
+                self.assertEqual(rc_rm_pri, 1)
+
+                # Switch primary, rename, then remove backup
+                self.assertEqual(cmd_sub(argparse.Namespace(sub_action="set-primary", id="sg-node")), 0)
+                primaries = [s["id"] for s in load_sources(cfg_dir)["subscriptions"] if s.get("primary")]
+                self.assertEqual(primaries, ["sg-node"])
+
+                self.assertEqual(cmd_sub(argparse.Namespace(sub_action="rename", id="sg-node", name="SG-Prime", clear=False)), 0)
+                sg = next(s for s in load_sources(cfg_dir)["subscriptions"] if s["id"] == "sg-node")
+                self.assertEqual(sg["name_override"], "SG-Prime")
+
+                self.assertEqual(cmd_sub(argparse.Namespace(sub_action="rm", id="backup-node", keep_cache=False)), 0)
+                self.assertFalse((cfg_dir / "sources/backup-node.yaml").exists())
+                self.assertEqual(stat.S_IMODE((cfg_dir / "sources.json").stat().st_mode), 0o600)
+
+    def test_mode_get_and_patch(self) -> None:
+        calls = []
+
+        def fake_api(ctrl, sec, method, path, payload=None, timeout=5):
+            calls.append((method, path, payload))
+            if method == "GET":
+                return 200, b'{"mode":"rule"}'
+            return 204, b""
+
+        with (
+            mock.patch("mihomo_mac.cli._runtime_endpoints", return_value=(7890, "127.0.0.1:9090", "sec")),
+            mock.patch("mihomo_mac.cli._api_request", side_effect=fake_api),
+        ):
+            self.assertEqual(cmd_mode(mock.Mock(mode=None, controller=None)), 0)
+            self.assertEqual(cmd_mode(mock.Mock(mode="global", controller=None)), 0)
+            self.assertEqual(cmd_mode(mock.Mock(mode="bogus", controller=None)), 2)
+
+        self.assertEqual(calls[0], ("GET", "/configs", None))
+        self.assertEqual(calls[1], ("PATCH", "/configs", {"mode": "global"}))
+
+
+class TestUpgradeAndMenubarInstall(unittest.TestCase):
+    def _make_menubar_zip(self, bad_path: bool = False) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            if bad_path:
+                zf.writestr("../escape.txt", b"boom")
+            else:
+                zf.writestr("Byway.app/Contents/Info.plist", b"<plist/>")
+                zf.writestr("Byway.app/Contents/MacOS/Byway", b"#!/bin/sh\necho ok\n")
+        return buf.getvalue()
+
+    def test_safe_extract_menubar_zip_verifies_sha256_and_blocks_zip_slip(self) -> None:
+        good_bytes = self._make_menubar_zip(bad_path=False)
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "Byway.app"
+            with mock.patch("mihomo_mac.cli._run", return_value=mock.Mock(returncode=0)):
+                installed = _safe_extract_menubar_zip(good_bytes, dest, expected_sha256=good_sha)
+            self.assertEqual(installed, dest)
+            self.assertTrue((dest / "Contents/MacOS/Byway").exists())
+
+            with self.assertRaises(RuntimeError):
+                _safe_extract_menubar_zip(good_bytes, dest, expected_sha256="0" * 64)
+
+            bad_bytes = self._make_menubar_zip(bad_path=True)
+            with self.assertRaises(RuntimeError):
+                _safe_extract_menubar_zip(bad_bytes, dest)
+
+    def test_install_menubar_from_zip(self) -> None:
+        good_bytes = self._make_menubar_zip(bad_path=False)
+        with tempfile.TemporaryDirectory() as td:
+            zip_path = Path(td) / "Byway-universal.zip"
+            zip_path.write_bytes(good_bytes)
+            dest = Path(td) / "Applications/Byway.app"
+            with mock.patch("mihomo_mac.cli._run", return_value=mock.Mock(returncode=0)):
+                rc = cmd_install_menubar(
+                    argparse.Namespace(
+                        from_zip=str(zip_path),
+                        sha256=hashlib.sha256(good_bytes).hexdigest(),
+                        build=False,
+                        prebuilt=False,
+                        version="latest",
+                        proxy=None,
+                        dest=str(dest),
+                        restart=False,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((dest / "Contents/MacOS/Byway").exists())
+
+    def test_upgrade_check_and_dirty_tree_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td)
+            (fake_repo / ".git").mkdir()
+
+            def fake_run_check(cmd, timeout=15, check=False):
+                if "fetch" in cmd:
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if "rev-parse" in cmd:
+                    return mock.Mock(returncode=0, stdout="abc1234\n", stderr="")
+                if "rev-list" in cmd:
+                    return mock.Mock(returncode=0, stdout="0\t2\n", stderr="")
+                if "log" in cmd:
+                    return mock.Mock(returncode=0, stdout="def5678 feat: shiny\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("mihomo_mac.cli.REPO_ROOT", fake_repo),
+                mock.patch("mihomo_mac.cli._run", side_effect=fake_run_check),
+            ):
+                rc = cmd_upgrade(
+                    argparse.Namespace(
+                        check=True,
+                        core=False,
+                        ui=False,
+                        all=False,
+                        no_menubar=False,
+                        rebuild_menubar=False,
+                        proxy=None,
+                    )
+                )
+            self.assertEqual(rc, 0)
+
+            # Dirty tree must refuse to pull
+            with (
+                mock.patch("mihomo_mac.cli.REPO_ROOT", fake_repo),
+                mock.patch(
+                    "mihomo_mac.cli._run",
+                    return_value=mock.Mock(returncode=0, stdout=" M mihomo_mac/cli.py\n", stderr=""),
+                ),
+            ):
+                rc_dirty = cmd_upgrade(
+                    argparse.Namespace(
+                        check=False,
+                        core=False,
+                        ui=False,
+                        all=False,
+                        no_menubar=False,
+                        rebuild_menubar=False,
+                        proxy=None,
+                    )
+                )
+            self.assertEqual(rc_dirty, 1)
 
 
 if __name__ == "__main__":
