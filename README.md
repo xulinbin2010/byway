@@ -11,8 +11,12 @@ English | [简体中文](README_CN.md)
 Instead of bundling a 200 MB Electron/WebView shell, **Byway** pairs the official Mihomo engine with:
 - A tiny native **AppKit Swift menu bar app** (`Byway.app`, `~600 KB`, `LSUIElement`, Universal `arm64` + `x86_64`)
 - A zero-dependency **Python 3 CLI** (`byway`, with backward-compatible `vpn` and `mihomoctl` aliases)
-- Instant **`zsh` terminal integration** (automatic `http_proxy` / `all_proxy` env sync on every new tab)
+- Instant **`zsh` / `bash` / `fish` terminal integration** (automatic `http_proxy` / `all_proxy` env sync on every new tab)
 - An offline **[MetaCubeXD](https://github.com/MetaCubeX/metacubexd)** web dashboard served on demand by the core (0 MB RAM when closed)
+
+<p align="center">
+  <img src="docs/menubar-preview.jpg" alt="Byway macOS native menu bar" width="340" />
+</p>
 
 ---
 

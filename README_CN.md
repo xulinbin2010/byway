@@ -11,8 +11,12 @@
 告别 200 MB 的 Electron/WebView 外壳，**Byway** 将官方 Mihomo 内核与以下极简原生组件解耦组合：
 - 原生 **AppKit Swift 菜单栏应用**（`Byway.app`，仅 `~600 KB`，`LSUIElement`，支持 `arm64` + `x86_64` Universal）
 - 零第三方 Python 依赖的 **`byway` CLI**（完整保留 `vpn` 与 `mihomoctl` 兼容别名）
-- 毫秒级 **`zsh` 终端联动**（新开终端自动同步 `http_proxy` / `all_proxy` 环境变量）
+- 毫秒级 **`zsh` / `bash` / `fish` 终端联动**（新开终端自动同步 `http_proxy` / `all_proxy` 环境变量）
 - 离线 **[MetaCubeXD](https://github.com/MetaCubeX/metacubexd)** Web 看板（按需浏览器打开，空闲占 0 内存、0 CPU）
+
+<p align="center">
+  <img src="docs/menubar-preview.jpg" alt="Byway macOS 原生菜单栏预览" width="340" />
+</p>
 
 ---
 
