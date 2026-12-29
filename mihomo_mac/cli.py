@@ -89,23 +89,24 @@ def _make_ssl_context(ca_file: Optional[str] = None, insecure: bool = False) -> 
     return ssl.create_default_context()
 
 
-def _urlopen_with_tls(
+def _urlopen_with_tls_response(
     req: urllib.request.Request,
     timeout: int,
     ca_file: Optional[str] = None,
     insecure: bool = False,
     proxy: Optional[str] = None,
-) -> bytes:
+) -> Tuple[bytes, Dict[str, str]]:
     handlers: List[Any] = []
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     elif proxy == "":
         handlers.append(urllib.request.ProxyHandler({}))
 
-    def _attempt(ctx: ssl.SSLContext) -> bytes:
+    def _attempt(ctx: ssl.SSLContext) -> Tuple[bytes, Dict[str, str]]:
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), *handlers)
         with opener.open(req, timeout=timeout) as resp:
-            return resp.read()
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.read(), headers
 
     ctx = _make_ssl_context(ca_file=ca_file, insecure=insecure)
     try:
@@ -120,6 +121,19 @@ def _urlopen_with_tls(
             fallback_ctx = _make_ssl_context(ca_file=str(SYSTEM_CA_FALLBACK), insecure=False)
             return _attempt(fallback_ctx)
         raise
+
+
+def _urlopen_with_tls(
+    req: urllib.request.Request,
+    timeout: int,
+    ca_file: Optional[str] = None,
+    insecure: bool = False,
+    proxy: Optional[str] = None,
+) -> bytes:
+    body, _ = _urlopen_with_tls_response(
+        req, timeout=timeout, ca_file=ca_file, insecure=insecure, proxy=proxy
+    )
+    return body
 
 
 def _api_request(
@@ -559,30 +573,150 @@ def cmd_install_ui(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fetch_one_subscription(sub: Dict[str, Any], cache_dir: Path, timeout: int) -> Tuple[str, bool, str]:
+SUBSCRIPTION_USER_AGENT = f"mihomoctl/{__version__} (ClashMeta; mihomo)"
+
+
+def parse_subscription_userinfo(header_value: str) -> Optional[Dict[str, Optional[int]]]:
+    """Parse a Clash/Mihomo `Subscription-Userinfo` header into byte/timestamp integers."""
+    if not header_value or not isinstance(header_value, str):
+        return None
+    parsed: Dict[str, int] = {}
+    for part in header_value.split(";"):
+        item = part.strip()
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        key = k.strip().lower()
+        val_str = v.strip()
+        if key not in ("upload", "download", "total", "expire"):
+            continue
+        try:
+            num = int(float(val_str))
+        except ValueError:
+            continue
+        if num >= 0:
+            parsed[key] = num
+    if not parsed:
+        return None
+    return {
+        "upload": parsed.get("upload", 0),
+        "download": parsed.get("download", 0),
+        "total": parsed.get("total", 0),
+        "expire": parsed.get("expire") if parsed.get("expire") else None,
+    }
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format a byte count using binary IEC units (B, KiB, MiB, GiB, TiB)."""
+    value = float(max(0, num_bytes))
+    units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    idx = 0
+    while value >= 1024.0 and idx < len(units) - 1:
+        value /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(value)} B"
+    if idx <= 2:
+        return f"{value:.1f} {units[idx]}"
+    return f"{value:.2f} {units[idx]}"
+
+
+def format_usage_summary(entry: Dict[str, Any]) -> str:
+    upload = int(entry.get("upload") or 0)
+    download = int(entry.get("download") or 0)
+    used = upload + download
+    total = int(entry.get("total") or 0)
+    if total > 0:
+        pct = min(999.9, (used / total) * 100.0)
+        summary = f"{format_bytes(used)} / {format_bytes(total)} ({pct:.1f}%)"
+    else:
+        summary = f"{format_bytes(used)} used"
+    expire = entry.get("expire")
+    if isinstance(expire, int) and expire > 0:
+        exp_str = time.strftime("%Y-%m-%d", time.localtime(expire))
+        summary += f" · exp {exp_str}"
+    return summary
+
+
+def load_usage_cache(cfg_dir: Path) -> Dict[str, Any]:
+    usage_path = cfg_dir / "usage.json"
+    if not usage_path.exists():
+        return {"updated_at": 0, "subscriptions": {}}
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("subscriptions"), dict):
+            return data
+    except Exception:
+        pass
+    return {"updated_at": 0, "subscriptions": {}}
+
+
+def save_usage_cache(cfg_dir: Path, entries: Dict[str, Dict[str, Any]]) -> Path:
+    ensure_private_dir(cfg_dir)
+    existing = load_usage_cache(cfg_dir)
+    merged_subs = dict(existing.get("subscriptions") or {})
+    merged_subs.update(entries)
+    now_ts = int(time.time())
+    payload = {
+        "updated_at": now_ts,
+        "subscriptions": merged_subs,
+    }
+    usage_path = cfg_dir / "usage.json"
+    write_private_file(usage_path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return usage_path
+
+
+def _build_usage_entry(sub: Dict[str, Any], info: Dict[str, Optional[int]], now_ts: int) -> Dict[str, Any]:
+    return {
+        "id": sub["id"],
+        "label": sub.get("name_override") or sub["id"],
+        "primary": bool(sub.get("primary", False)),
+        "upload": int(info.get("upload") or 0),
+        "download": int(info.get("download") or 0),
+        "total": int(info.get("total") or 0),
+        "expire": info.get("expire"),
+        "updated_at": now_ts,
+    }
+
+
+def _fetch_one_subscription(
+    sub: Dict[str, Any],
+    cache_dir: Path,
+    timeout: int,
+    save_body: bool = True,
+) -> Tuple[str, bool, str, Optional[Dict[str, Any]]]:
     sub_id = sub["id"]
     url = sub["url"]
     safe_url = redact_url(url)
     ca_file = sub.get("ca_file")
     insecure = bool(sub.get("insecure_tls", False))
-    req = urllib.request.Request(url, headers={"User-Agent": f"mihomoctl/{__version__}"})
+    req = urllib.request.Request(url, headers={"User-Agent": SUBSCRIPTION_USER_AGENT})
     try:
-        raw = _urlopen_with_tls(req, timeout=timeout, ca_file=ca_file, insecure=insecure, proxy="")
+        raw, headers = _urlopen_with_tls_response(
+            req, timeout=timeout, ca_file=ca_file, insecure=insecure, proxy=""
+        )
+        info = parse_subscription_userinfo(headers.get("subscription-userinfo", ""))
+        usage_entry = _build_usage_entry(sub, info, int(time.time())) if info else None
+
+        if not save_body:
+            if usage_entry:
+                return sub_id, True, f"OK {sub_id} ({safe_url}): {format_usage_summary(usage_entry)}", usage_entry
+            return sub_id, True, f"OK {sub_id} ({safe_url}): server did not return Subscription-Userinfo", None
+
         text = raw.decode("utf-8")
         doc = parse_subscription_content(text, sub_id)
         cache_path = cache_dir / f"{sub_id}.yaml"
         write_private_file(cache_path, raw)
-        return (
-            sub_id,
-            True,
-            f"OK {sub_id} ({safe_url}): {len(doc['proxies'])} proxy, {len(doc.get('rules') or [])} rules",
-        )
+        msg = f"OK {sub_id} ({safe_url}): {len(doc['proxies'])} proxy, {len(doc.get('rules') or [])} rules"
+        if usage_entry:
+            msg += f" | usage: {format_usage_summary(usage_entry)}"
+        return sub_id, True, msg, usage_entry
     except Exception as exc:
         err_msg = str(exc)
         # Ensure full token URL never leaks in exception strings.
         if url in err_msg:
             err_msg = err_msg.replace(url, safe_url)
-        return sub_id, False, f"FAIL {sub_id} ({safe_url}): {type(exc).__name__}: {err_msg}"
+        return sub_id, False, f"FAIL {sub_id} ({safe_url}): {type(exc).__name__}: {err_msg}", None
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -594,19 +728,93 @@ def cmd_sync(args: argparse.Namespace) -> int:
     sources = load_sources(cfg_dir)
     subs = sources["subscriptions"]
     failed = 0
+    usage_updates: Dict[str, Dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(subs))) as pool:
-        futures = [pool.submit(_fetch_one_subscription, sub, cache_dir, args.timeout) for sub in subs]
+        futures = [pool.submit(_fetch_one_subscription, sub, cache_dir, args.timeout, True) for sub in subs]
         for fut in futures:
-            _, ok, message = fut.result()
+            sub_id, ok, message, usage_entry = fut.result()
             if ok:
                 print(message)
+                if usage_entry is not None:
+                    usage_updates[sub_id] = usage_entry
             else:
                 _eprint(message)
                 failed += 1
 
+    if usage_updates:
+        save_usage_cache(cfg_dir, usage_updates)
+
     if failed:
         _eprint(f"{failed} subscription(s) failed; previous cached files were preserved.")
         return 1
+    return 0
+
+
+def _ordered_usage_items(usage_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
+    subs = usage_cache.get("subscriptions") or {}
+    items = [v for v in subs.values() if isinstance(v, dict)]
+    items.sort(key=lambda it: (not bool(it.get("primary")), str(it.get("label") or it.get("id") or "")))
+    return items
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    """Show subscription monthly data usage from cache or live Subscription-Userinfo headers."""
+    cfg_dir = default_config_dir()
+    usage_path = cfg_dir / "usage.json"
+    should_refresh = bool(args.refresh) or not usage_path.exists()
+
+    if should_refresh:
+        if not (cfg_dir / "sources.json").exists():
+            _eprint(f"Missing {cfg_dir / 'sources.json'}; run `mihomoctl init` first.")
+            return 1
+        sources = load_sources(cfg_dir)
+        subs = sources["subscriptions"]
+        cache_dir = cfg_dir / "sources"
+        usage_updates: Dict[str, Dict[str, Any]] = {}
+        failed = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(subs))) as pool:
+            futures = [pool.submit(_fetch_one_subscription, sub, cache_dir, args.timeout, False) for sub in subs]
+            for fut in futures:
+                sub_id, ok, message, usage_entry = fut.result()
+                if ok:
+                    if usage_entry is not None:
+                        usage_updates[sub_id] = usage_entry
+                else:
+                    _eprint(message)
+                    failed += 1
+        if usage_updates:
+            save_usage_cache(cfg_dir, usage_updates)
+        if failed and not usage_updates and not usage_path.exists():
+            return 1
+
+    cache = load_usage_cache(cfg_dir)
+    items = _ordered_usage_items(cache)
+    if args.json:
+        print(json.dumps(cache, ensure_ascii=False, indent=2))
+        return 0
+
+    if not items:
+        print("No subscription usage data available (provider did not return Subscription-Userinfo header).")
+        return 0
+
+    print("=== Subscription Usage ===")
+    for item in items:
+        label = item.get("label") or item.get("id") or "unknown"
+        tag = " [primary]" if item.get("primary") else ""
+        upload = int(item.get("upload") or 0)
+        download = int(item.get("download") or 0)
+        used = upload + download
+        total = int(item.get("total") or 0)
+        print(f"{label}{tag}: {format_usage_summary(item)}")
+        details = [f"up {format_bytes(upload)}", f"down {format_bytes(download)}"]
+        if total > 0:
+            remaining = max(0, total - used)
+            details.append(f"left {format_bytes(remaining)}")
+        print(f"  ({', '.join(details)})")
+
+    updated_at = int(cache.get("updated_at") or 0)
+    if updated_at > 0:
+        print(f"Updated: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(updated_at))}")
     return 0
 
 
@@ -989,6 +1197,7 @@ def _collect_status(
         "system_proxy_protocols": {k: f"{h}:{p}" for k, (h, p) in sys_proxy["protocols"].items()},
         "proxy_now": proxy_now,
         "final_now": final_now,
+        "usage": load_usage_cache(cfg_dir),
     }
 
 
@@ -1008,6 +1217,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("System proxy: OFF (direct)")
     if st["core_running"]:
         print(f"Selection: {GROUP_PROXY}={st['proxy_now']}  {GROUP_FINAL}={st['final_now']}")
+    usage_items = _ordered_usage_items(st.get("usage") or {})
+    if usage_items:
+        parts = [f"{it.get('label') or it.get('id')}: {format_usage_summary(it)}" for it in usage_items]
+        print(f"Usage: {' | '.join(parts)}")
     return 0
 
 
@@ -1410,6 +1623,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", help="Fetch subscriptions from sources.json into local cache")
     p_sync.add_argument("--timeout", type=int, default=20)
     p_sync.set_defaults(func=cmd_sync)
+
+    p_usage = sub.add_parser("usage", help="Show subscription monthly traffic quota and usage")
+    p_usage.add_argument("--refresh", action="store_true", help="Fetch fresh Subscription-Userinfo headers now")
+    p_usage.add_argument("--json", action="store_true", help="Output raw usage cache as JSON")
+    p_usage.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds when refreshing")
+    p_usage.set_defaults(func=cmd_usage)
 
     p_build = sub.add_parser("build", help="Merge cached subscriptions and validate config.yaml")
     p_build.add_argument("--check-only", action="store_true", help="Validate without replacing config.yaml")

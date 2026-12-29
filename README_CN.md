@@ -83,7 +83,8 @@ vpn ui
 | 命令 | 作用 |
 |---|---|
 | `vpn on` / `vpn off` | 开关 macOS 系统代理（仅作用于活跃物理网卡）并同步当前终端代理变量 |
-| `vpn status` | 查看内核版本、端口、LaunchAgents、系统代理归属与当前选中节点 |
+| `vpn status` | 查看内核版本、端口、LaunchAgents、系统代理归属、当前节点与订阅流量用量 |
+| `vpn usage` | 查看订阅当月流量使用量与剩余配额（加 `--refresh` 实时刷新） |
 | `vpn doctor` | 全链路体检：内核、三份 `0600` 权限、Controller API、离线 UI、规则集与实网探测 |
 | `vpn ui` | 打开 `http://127.0.0.1:9090/ui` 并自动将面板密钥复制到剪贴板 |
 | `vpn env off` / `vpn env on` | 仅在当前终端标签页临时关闭 / 开启代理环境变量 |
@@ -146,7 +147,7 @@ mihomo-mac/
 ```
 
 所有运行期敏感状态都保存在仓库外的 `~/.config/mihomo/`（`0700`）：
-- `sources.json`、`secret`、`config.yaml`、`sources/*.yaml`、`last-system-proxy.json` 严格权限 `0600`
+- `sources.json`、`secret`、`config.yaml`、`sources/*.yaml`、`last-system-proxy.json`、`usage.json` 严格权限 `0600`
 - `ui/` 存放离线 MetaCubeXD 静态资源
 
 ---

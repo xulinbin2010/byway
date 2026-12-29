@@ -83,7 +83,8 @@ vpn ui
 | Command | Description |
 |---|---|
 | `vpn on` / `vpn off` | Toggle macOS system proxy (active physical interfaces only) and sync current terminal env |
-| `vpn status` | Show core status, ports, LaunchAgents, system proxy ownership, and active node |
+| `vpn status` | Show core status, ports, LaunchAgents, system proxy ownership, active node, and subscription usage |
+| `vpn usage` | Show subscription monthly traffic quota/usage (pass `--refresh` to fetch live headers) |
 | `vpn doctor` | End-to-end check: binary, `0600` permissions, Controller API, offline UI, rule-providers, live probes |
 | `vpn ui` | Open `http://127.0.0.1:9090/ui` and copy Controller secret to clipboard |
 | `vpn env off` / `vpn env on` | Override proxy environment variables for the current terminal session only |
@@ -146,7 +147,7 @@ mihomo-mac/
 ```
 
 All runtime state lives outside the repo in `~/.config/mihomo/` (`0700`):
-- `sources.json`, `secret`, `config.yaml`, `sources/*.yaml`, `last-system-proxy.json` — strictly `0600`
+- `sources.json`, `secret`, `config.yaml`, `sources/*.yaml`, `last-system-proxy.json`, `usage.json` — strictly `0600`
 - `ui/` — offline MetaCubeXD static files served by Mihomo on `/ui`
 
 ---

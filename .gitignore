@@ -8,6 +8,7 @@ config.yaml
 !.github/workflows/*.yml
 !.github/workflows/*.yaml
 last-system-proxy.json
+usage.json
 ui/
 
 # Build artifacts & archives

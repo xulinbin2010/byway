@@ -6,6 +6,22 @@ struct SourcesConfig: Decodable {
     let controller: String?
 }
 
+struct UsageEntry: Decodable {
+    let id: String
+    let label: String?
+    let primary: Bool?
+    let upload: Int64?
+    let download: Int64?
+    let total: Int64?
+    let expire: Int64?
+    let updated_at: Int64?
+}
+
+struct UsageCache: Decodable {
+    let updated_at: Int64?
+    let subscriptions: [String: UsageEntry]?
+}
+
 struct ProxyEntry {
     let name: String
     let type: String
@@ -28,6 +44,8 @@ struct AppSnapshot {
     let sysProxy: SystemProxySnapshot
     let proxyGroup: ProxyEntry?
     let finalGroup: ProxyEntry?
+    let usageItems: [UsageEntry]
+    let usageUpdatedAt: Int64?
     let statusMessage: String?
 }
 
@@ -137,13 +155,61 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return SystemProxySnapshot(enabled: true, matchesPort: allMatch, conflict: conflict, summary: labels.joined(separator: ", "))
     }
 
+    nonisolated private func loadUsageCache() -> (items: [UsageEntry], updatedAt: Int64?) {
+        let usageURL = configDir.appendingPathComponent("usage.json")
+        guard let data = try? Data(contentsOf: usageURL),
+              let cache = try? JSONDecoder().decode(UsageCache.self, from: data),
+              let subs = cache.subscriptions else {
+            return ([], nil)
+        }
+        let ordered = subs.values.sorted { lhs, rhs in
+            let lp = lhs.primary ?? false
+            let rp = rhs.primary ?? false
+            if lp != rp { return lp }
+            return (lhs.label ?? lhs.id) < (rhs.label ?? rhs.id)
+        }
+        return (ordered, cache.updated_at)
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        var value = Double(max(0, bytes))
+        let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+        var idx = 0
+        while value >= 1024.0 && idx < units.count - 1 {
+            value /= 1024.0
+            idx += 1
+        }
+        if idx == 0 {
+            return "\(Int64(value)) B"
+        }
+        if idx <= 2 {
+            return String(format: "%.1f %@", value, units[idx])
+        }
+        return String(format: "%.2f %@", value, units[idx])
+    }
+
+    private func formatShortTimestamp(_ ts: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ts))
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt.string(from: date)
+    }
+
+    private func formatDateOnly(_ ts: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ts))
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+
     nonisolated private func fetchSnapshot() -> AppSnapshot {
         let cfg = loadRuntimeConfig()
         let sysProxy = readSystemProxy(expectedPort: cfg.mixedPort)
+        let usage = loadUsageCache()
 
         let urlStr = controllerBaseURL(cfg.controller) + "/proxies"
         guard let url = URL(string: urlStr) else {
-            return AppSnapshot(mixedPort: cfg.mixedPort, controller: cfg.controller, coreOnline: false, sysProxy: sysProxy, proxyGroup: nil, finalGroup: nil, statusMessage: "Invalid controller URL")
+            return AppSnapshot(mixedPort: cfg.mixedPort, controller: cfg.controller, coreOnline: false, sysProxy: sysProxy, proxyGroup: nil, finalGroup: nil, usageItems: usage.items, usageUpdatedAt: usage.updatedAt, statusMessage: "Invalid controller URL")
         }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
@@ -213,6 +279,8 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sysProxy: sysProxy,
             proxyGroup: proxyGroup,
             finalGroup: finalGroup,
+            usageItems: usage.items,
+            usageUpdatedAt: usage.updatedAt,
             statusMessage: statusMsg
         )
     }
@@ -306,7 +374,58 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(parent)
         }
 
+        if !snap.usageItems.isEmpty {
+            menu.addItem(.separator())
+            let updatedSuffix = snap.usageUpdatedAt.flatMap { $0 > 0 ? " (\(formatShortTimestamp($0)))" : nil } ?? ""
+            let usageHeader = NSMenuItem(title: "Subscription Usage\(updatedSuffix)", action: nil, keyEquivalent: "")
+            usageHeader.isEnabled = false
+            menu.addItem(usageHeader)
+
+            for item in snap.usageItems {
+                let name = item.label ?? item.id
+                let up = item.upload ?? 0
+                let down = item.download ?? 0
+                let used = up + down
+                let total = item.total ?? 0
+                let line: String
+                if total > 0 {
+                    let pct = min(999.9, (Double(used) / Double(total)) * 100.0)
+                    line = "\(name): \(formatBytes(used)) / \(formatBytes(total)) (\(String(format: "%.1f", pct))%)"
+                } else {
+                    line = "\(name): \(formatBytes(used)) used"
+                }
+
+                let detailMenu = NSMenu()
+                let upItem = NSMenuItem(title: "Upload: \(formatBytes(up))", action: nil, keyEquivalent: "")
+                upItem.isEnabled = false
+                detailMenu.addItem(upItem)
+
+                let downItem = NSMenuItem(title: "Download: \(formatBytes(down))", action: nil, keyEquivalent: "")
+                downItem.isEnabled = false
+                detailMenu.addItem(downItem)
+
+                if total > 0 {
+                    let rem = max(0, total - used)
+                    let remItem = NSMenuItem(title: "Remaining: \(formatBytes(rem))", action: nil, keyEquivalent: "")
+                    remItem.isEnabled = false
+                    detailMenu.addItem(remItem)
+                }
+                if let exp = item.expire, exp > 0 {
+                    let expItem = NSMenuItem(title: "Expires: \(formatDateOnly(exp))", action: nil, keyEquivalent: "")
+                    expItem.isEnabled = false
+                    detailMenu.addItem(expItem)
+                }
+                detailMenu.addItem(.separator())
+                detailMenu.addItem(makeItem("Refresh Usage", action: #selector(refreshUsage)))
+
+                let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+                row.submenu = detailMenu
+                menu.addItem(row)
+            }
+        }
+
         menu.addItem(.separator())
+        menu.addItem(makeItem("Refresh Usage", action: #selector(refreshUsage)))
         menu.addItem(makeItem("Test Latency", action: #selector(testLatency)))
         menu.addItem(makeItem("Open MetaCubeXD Panel", action: #selector(openPanel)))
         menu.addItem(makeItem("Copy Panel Secret", action: #selector(copyPanelSecret)))
@@ -386,6 +505,14 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         runCLI(["delay", "PROXY"]) { [weak self] code, msg in
             let title = code == 0 ? "Latency Test" : "Latency Test Failed"
             self?.showAlert(title: title, message: msg.isEmpty ? "No results" : msg)
+        }
+    }
+
+    @objc private func refreshUsage() {
+        runCLI(["usage", "--refresh"]) { [weak self] code, msg in
+            if code != 0 {
+                self?.showAlert(title: "Usage Refresh Failed", message: msg.isEmpty ? "Failed to refresh usage" : msg)
+            }
         }
     }
 

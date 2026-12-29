@@ -30,10 +30,16 @@ from mihomo_mac.cli import (
     cmd_proxy,
     cmd_rescue,
     cmd_service,
+    cmd_sync,
     cmd_ui,
+    cmd_usage,
     discover_active_network_services,
+    format_bytes,
+    format_usage_summary,
     is_port_in_use,
+    load_usage_cache,
     parse_scutil_proxy,
+    parse_subscription_userinfo,
     proxy_conflicts_with_port,
     proxy_matches_port,
     summarize_system_proxy,
@@ -337,6 +343,72 @@ class TestCLIStageA(unittest.TestCase):
                 self.assertEqual(rc2, 0)
                 data2 = json.loads(src_path.read_text(encoding="utf-8"))
                 self.assertEqual(len(data2["subscriptions"]), 2)
+
+    def test_parse_subscription_userinfo_and_format_bytes(self) -> None:
+        parsed = parse_subscription_userinfo("upload=1073741824; download=2147483648; total=10737418240; expire=1893456000")
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["upload"], 1073741824)
+        self.assertEqual(parsed["download"], 2147483648)
+        self.assertEqual(parsed["total"], 10737418240)
+        self.assertEqual(parsed["expire"], 1893456000)
+
+        self.assertEqual(format_bytes(512), "512 B")
+        self.assertEqual(format_bytes(1024 * 1024), "1.0 MiB")
+        self.assertEqual(format_bytes(1024 ** 3), "1.00 GiB")
+        self.assertEqual(format_bytes(3 * (1024 ** 4)), "3.00 TiB")
+
+        summary = format_usage_summary(parsed)
+        self.assertIn("3.00 GiB / 10.00 GiB (30.0%)", summary)
+        self.assertIn("exp ", summary)
+
+        no_expire = parse_subscription_userinfo("UPLOAD=100; DOWNLOAD=200; TOTAL=1000")
+        self.assertIsNotNone(no_expire)
+        assert no_expire is not None
+        self.assertIsNone(no_expire["expire"])
+        self.assertIsNone(parse_subscription_userinfo("invalid header"))
+        self.assertIsNone(parse_subscription_userinfo(""))
+
+    def test_sync_and_usage_refresh_save_0600_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td)
+            write_private_file(cfg_dir / "sources.json", json.dumps(_sample_sources()).encode("utf-8"))
+
+            body_a = json.dumps(_sample_doc("Node-A", with_dns=True)).encode("utf-8")
+            body_b = json.dumps(_sample_doc("Node-B")).encode("utf-8")
+
+            def fake_fetch(req, timeout, ca_file=None, insecure=False, proxy=None):
+                if "secret-token-1" in req.full_url:
+                    return body_a, {"subscription-userinfo": "upload=1073741824; download=1073741824; total=10737418240"}
+                return body_b, {"subscription-userinfo": "upload=0; download=536870912; total=2147483648"}
+
+            with (
+                mock.patch.dict(os.environ, {"MIHOMO_CONFIG_DIR": str(cfg_dir)}),
+                mock.patch("mihomo_mac.cli._urlopen_with_tls_response", side_effect=fake_fetch),
+            ):
+                rc = cmd_sync(mock.Mock(timeout=10))
+                self.assertEqual(rc, 0)
+                usage_path = cfg_dir / "usage.json"
+                self.assertTrue(usage_path.exists())
+                self.assertEqual(stat.S_IMODE(usage_path.stat().st_mode), 0o600)
+                raw_text = usage_path.read_text(encoding="utf-8")
+                self.assertNotIn("secret-token-1", raw_text)
+                self.assertNotIn("example.invalid", raw_text)
+
+                cache = load_usage_cache(cfg_dir)
+                self.assertEqual(cache["subscriptions"]["primary-node"]["label"], "Node-A")
+                self.assertEqual(cache["subscriptions"]["primary-node"]["total"], 10737418240)
+                self.assertEqual(cache["subscriptions"]["backup-node"]["label"], "Node-B")
+
+                # Cached usage read succeeds without network call
+                rc_u = cmd_usage(mock.Mock(refresh=False, json=False, timeout=10))
+                self.assertEqual(rc_u, 0)
+
+                # Refresh updates cache without modifying cached YAML mtime/content
+                (cfg_dir / "sources" / "primary-node.yaml").write_text("SENTINEL", encoding="utf-8")
+                rc_r = cmd_usage(mock.Mock(refresh=True, json=True, timeout=10))
+                self.assertEqual(rc_r, 0)
+                self.assertEqual((cfg_dir / "sources" / "primary-node.yaml").read_text(encoding="utf-8"), "SENTINEL")
 
 
 class TestSystemAndSafety(unittest.TestCase):

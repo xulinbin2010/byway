@@ -115,7 +115,7 @@ vpn() {
             "$_MIHOMO_CTL" rescue "$@"
             _mihomo_clear_env
             ;;
-        init|sync|build|doctor|status|group|delay)
+        init|sync|build|doctor|status|usage|group|delay)
             "$_MIHOMO_CTL" "$cmd" "$@"
             ;;
         restart|reload|start|stop|logs|install)
