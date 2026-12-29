@@ -2,8 +2,8 @@
 
 English | [简体中文](README_CN.md)
 
-[![CI](https://github.com/xulinbin2010/mihomo-mac/actions/workflows/ci.yml/badge.svg)](https://github.com/xulinbin2010/mihomo-mac/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/xulinbin2010/mihomo-mac)](https://github.com/xulinbin2010/mihomo-mac/releases)
+[![CI](https://github.com/xulinbin2010/byway/actions/workflows/ci.yml/badge.svg)](https://github.com/xulinbin2010/byway/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xulinbin2010/byway)](https://github.com/xulinbin2010/byway/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Fast, silent, native proxy routing for macOS** — powered by [Mihomo](https://github.com/MetaCubeX/mihomo).
@@ -47,13 +47,13 @@ Instead of bundling a 200 MB Electron/WebView shell, **Byway** pairs the officia
 ### 1. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/xulinbin2010/mihomo-mac/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/xulinbin2010/byway/main/install.sh | bash
 ```
 
 Or clone manually:
 
 ```bash
-git clone https://github.com/xulinbin2010/mihomo-mac.git byway
+git clone https://github.com/xulinbin2010/byway.git
 cd byway
 ./install.sh
 ```
@@ -170,7 +170,7 @@ byway upgrade
 byway upgrade --all
 ```
 
-Re-running the one-line installer (`curl -fsSL https://raw.githubusercontent.com/xulinbin2010/mihomo-mac/main/install.sh | bash`) also pulls the latest commits and refreshes `Byway.app` automatically.
+Re-running the one-line installer (`curl -fsSL https://raw.githubusercontent.com/xulinbin2010/byway/main/install.sh | bash`) also pulls the latest commits and refreshes `Byway.app` automatically.
 
 ---
 

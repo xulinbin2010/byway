@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${BYWAY_REPO:-${MIHOMO_MAC_REPO:-https://github.com/xulinbin2010/mihomo-mac.git}}"
+REPO_URL="${BYWAY_REPO:-${MIHOMO_MAC_REPO:-https://github.com/xulinbin2010/byway.git}}"
 DEFAULT_INSTALL_DIR="$HOME/.local/share/byway"
 if [[ ! -d "$DEFAULT_INSTALL_DIR" && -d "$HOME/.local/share/mihomo-mac" ]]; then
     DEFAULT_INSTALL_DIR="$HOME/.local/share/mihomo-mac"

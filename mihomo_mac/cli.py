@@ -72,7 +72,7 @@ VIRTUAL_SERVICE_KEYWORDS = (
 )
 GITHUB_MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases"
 METACUBEXD_ZIP_URL = "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
-GITHUB_SELF_REPO = os.environ.get("BYWAY_GITHUB_REPO") or os.environ.get("MIHOMO_MAC_GITHUB_REPO") or "xulinbin2010/mihomo-mac"
+GITHUB_SELF_REPO = os.environ.get("BYWAY_GITHUB_REPO") or os.environ.get("MIHOMO_MAC_GITHUB_REPO") or "xulinbin2010/byway"
 GITHUB_SELF_RELEASES_API = f"https://api.github.com/repos/{GITHUB_SELF_REPO}/releases"
 MENUBAR_RELEASE_ASSET = "Byway-universal.zip"
 
@@ -772,7 +772,7 @@ def _hash_files(paths: List[Path]) -> str:
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
-    """Safely upgrade mihomo-mac toolkit (and optionally core/UI) with zero downtime to core."""
+    """Safely upgrade Byway (and optionally core/UI) with zero downtime to core."""
     if not (REPO_ROOT / ".git").exists():
         _eprint(
             f"{REPO_ROOT} is not a git repository; re-run the installer (`curl -fsSL https://raw.githubusercontent.com/{GITHUB_SELF_REPO}/main/install.sh | bash`) to upgrade."

@@ -1,4 +1,4 @@
-"""Unit tests for mihomo-mac (isolated temp dirs & mocks; no real URLs or system mutation)."""
+"""Unit tests for Byway (isolated temp dirs & mocks; no real URLs or system mutation)."""
 
 from __future__ import annotations
 

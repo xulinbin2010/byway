@@ -2,8 +2,8 @@
 
 [English](README.md) | 简体中文
 
-[![CI](https://github.com/xulinbin2010/mihomo-mac/actions/workflows/ci.yml/badge.svg)](https://github.com/xulinbin2010/mihomo-mac/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/xulinbin2010/mihomo-mac)](https://github.com/xulinbin2010/mihomo-mac/releases)
+[![CI](https://github.com/xulinbin2010/byway/actions/workflows/ci.yml/badge.svg)](https://github.com/xulinbin2010/byway/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xulinbin2010/byway)](https://github.com/xulinbin2010/byway/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **面向 macOS 开发者的零 Electron 原生轻量代理路由工具**（Powered by [Mihomo](https://github.com/MetaCubeX/mihomo)）。
@@ -47,13 +47,13 @@
 ### 1. 一键安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/xulinbin2010/mihomo-mac/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/xulinbin2010/byway/main/install.sh | bash
 ```
 
 或手动克隆后安装：
 
 ```bash
-git clone https://github.com/xulinbin2010/mihomo-mac.git byway
+git clone https://github.com/xulinbin2010/byway.git
 cd byway
 ./install.sh
 ```
@@ -170,7 +170,7 @@ byway upgrade
 byway upgrade --all
 ```
 
-重新执行一键安装命令（`curl -fsSL https://raw.githubusercontent.com/xulinbin2010/mihomo-mac/main/install.sh | bash`）或在本地克隆目录执行 `./install.sh --upgrade`，同样会自动拉取最新代码并零断流刷新菜单栏。
+重新执行一键安装命令（`curl -fsSL https://raw.githubusercontent.com/xulinbin2010/byway/main/install.sh | bash`）或在本地克隆目录执行 `./install.sh --upgrade`，同样会自动拉取最新代码并零断流刷新菜单栏。
 
 ---
 
