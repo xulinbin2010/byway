@@ -2,6 +2,20 @@
 
 All notable changes to **Byway** (formerly `mihomo-mac`) are documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Added
+- **Smart Layered Multi-Subscription Merging**: When 2+ subscriptions are configured, multi-node subscriptions automatically get their own dedicated `select` proxy group while single-node subscriptions enter `PROXY` directly; duplicate or colliding node/group names are auto-disambiguated without failing builds.
+- **Refined Bilingual Native Menu Bar (`Byway.app`)**:
+  - Auto-detects macOS system language with instant in-menu switching (`Auto` / `简体中文` / `English`), localizing built-in group names in the UI without touching underlying config names.
+  - Nested subscription submenus inside `PROXY` for one-click node & group switching, compact single-row subscription usage summary submenu, and collapsed `Advanced Groups` (`FINAL` + auto groups).
+  - Status bar resolves nested selections cleanly to the active leaf node.
+- **Multi-Shell Integration**: Seamless support for `zsh`, `bash`, and `fish` in `install.sh`, `uninstall.sh`, and `byway init`.
+
+### Changed
+- **Accurate Latency Defaults**: Enable `unified-delay: true` and `tcp-concurrent: true` by default when not specified by the primary subscription so latency tests measure true single-RTT response times.
+- **`byway status` / `byway build`**: Display nested proxy selection chains and concise proxy counts for large subscriptions.
+
 ## [0.2.0] - 2026-12-29
 
 ### Changed
