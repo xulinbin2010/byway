@@ -915,7 +915,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if c_rc != 0:
             return c_rc
         if _is_launchd_loaded(LAUNCHD_CORE_LABEL):
-            print("Note: live core was kept running (zero downtime). Run `vpn restart --target core` when convenient to use the new binary.")
+            print("Note: live core was kept running (zero downtime). Run `byway restart --target core` when convenient to use the new binary.")
 
     if args.ui or args.all:
         print("\nUpdating offline MetaCubeXD dashboard ...")
@@ -1145,7 +1145,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
 
     if should_refresh:
         if not (cfg_dir / "sources.json").exists():
-            _eprint(f"Missing {cfg_dir / 'sources.json'}; run `mihomoctl init` first.")
+            _eprint(f"Missing {cfg_dir / 'sources.json'}; run `byway init` first.")
             return 1
         sources = load_sources(cfg_dir)
         subs = sources["subscriptions"]
@@ -1212,7 +1212,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     action = "Validated (check-only)" if not result["written"] else f"Wrote {result['config_path']}"
     print(f"{action}")
     print(f"  mixed-port: {result['mixed_port']}  controller: {result['controller']}")
-    print(f"  proxies: {', '.join(result['proxies'])}")
+    proxies_list = result["proxies"]
+    if len(proxies_list) <= 12:
+        print(f"  proxies ({len(proxies_list)}): {', '.join(proxies_list)}")
+    else:
+        preview = ", ".join(proxies_list[:10])
+        print(f"  proxies ({len(proxies_list)}): {preview}, ... (+{len(proxies_list) - 10} more)")
     print(f"  groups: {', '.join(result['groups'])}")
     print(f"  rule-providers ({len(result['rule_providers'])}): {', '.join(result['rule_providers'])}")
     print(f"  rules: {result['rules_count']}  dns: {'yes' if result['has_dns'] else 'no'}")
@@ -1277,7 +1282,7 @@ def cmd_service(args: argparse.Namespace) -> int:
         target = args.target
         if target in ("core", "all"):
             if not config_path.exists():
-                _eprint(f"Missing {config_path}; run `mihomoctl build` first.")
+                _eprint(f"Missing {config_path}; run `byway build` first.")
                 return 1
             dest = _install_launchd_plist(
                 LAUNCHD_CORE_LABEL,
@@ -1310,7 +1315,7 @@ def cmd_service(args: argparse.Namespace) -> int:
             mixed_port, controller, _ = _runtime_endpoints(cfg_dir)
             ctrl_host, ctrl_port = parse_host_port(controller)
             if not core_plist.exists():
-                _eprint(f"Missing {core_plist}; run `mihomoctl service install` first.")
+                _eprint(f"Missing {core_plist}; run `byway service install` first.")
                 return 1
             if not _is_launchd_loaded(LAUNCHD_CORE_LABEL):
                 if is_port_in_use("127.0.0.1", mixed_port):
@@ -1326,7 +1331,7 @@ def cmd_service(args: argparse.Namespace) -> int:
                 _bootstrap_plist(menubar_plist, LAUNCHD_MENUBAR_LABEL)
                 print(f"Started {LAUNCHD_MENUBAR_LABEL}")
             elif args.target == "menubar":
-                _eprint(f"Missing {menubar_plist}; run `mihomoctl service install --target menubar` first.")
+                _eprint(f"Missing {menubar_plist}; run `byway service install --target menubar` first.")
                 return 1
         return 0
 
@@ -1352,7 +1357,7 @@ def cmd_service(args: argparse.Namespace) -> int:
     if action == "restart":
         if args.target in ("core", "all"):
             if not core_plist.exists():
-                _eprint(f"Missing {core_plist}; run `mihomoctl service install` first.")
+                _eprint(f"Missing {core_plist}; run `byway service install` first.")
                 return 1
             if config_path.exists() and mihomo_bin.exists():
                 proc = _run([str(mihomo_bin), "-d", str(cfg_dir), "-f", str(config_path), "-t"], timeout=20)
@@ -1366,7 +1371,7 @@ def cmd_service(args: argparse.Namespace) -> int:
                 _bootstrap_plist(menubar_plist, LAUNCHD_MENUBAR_LABEL)
                 print(f"Restarted {LAUNCHD_MENUBAR_LABEL}")
             elif args.target == "menubar":
-                _eprint(f"Missing {menubar_plist}; run `mihomoctl service install --target menubar` first.")
+                _eprint(f"Missing {menubar_plist}; run `byway service install --target menubar` first.")
                 return 1
         return 0
 
@@ -1452,7 +1457,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
             _eprint(
                 f"Conflict circuit breaker: system proxy is already managed by another endpoint ({current_desc}).\n"
                 "Please turn off the System Proxy switch in your existing client (e.g. Clash Verge) first, "
-                "keeping it running as a standby fallback, then retry `mihomoctl proxy on`."
+                "keeping it running as a standby fallback, then retry `byway on`."
             )
             return 2
 
@@ -1474,7 +1479,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         if proxy_conflicts_with_port(sys_proxy, mixed_port) and not args.force:
             _eprint(
                 "System proxy points to another client/port; refusing to turn it off. "
-                "Use `--force` or `mihomoctl rescue` to clear all system proxies."
+                "Use `--force` or `byway rescue` to clear all system proxies."
             )
             return 2
         services = _get_all_enabled_services() if args.force else _get_active_physical_services()
@@ -1540,7 +1545,7 @@ def _apply_and_reload_after_sources_edit(
 ) -> Tuple[bool, str]:
     """Validate/build config.yaml after editing sources.json; roll back on error and hot-reload if core is up."""
     if no_apply:
-        return True, "Saved sources.json (--no-apply; run `vpn build && vpn reload` when ready)."
+        return True, "Saved sources.json (--no-apply; run `byway build && byway reload` when ready)."
 
     sources_path = cfg_dir / "sources.json"
     mihomo_bin = default_mihomo_bin()
@@ -1654,7 +1659,7 @@ def cmd_rule(args: argparse.Namespace) -> int:
             return 0
         domain = (args.domain or "").strip()
         if not domain:
-            _eprint("Usage: mihomoctl rule bypass [list|add <domain>|rm <domain>]")
+            _eprint("Usage: byway rule bypass [list|add <domain>|rm <domain>]")
             return 2
         if sub_action == "add":
             if domain in custom_bypass:
@@ -1664,7 +1669,7 @@ def cmd_rule(args: argparse.Namespace) -> int:
             sources["bypass_domains"] = custom_bypass
             save_sources(cfg_dir, sources)
             print(f"Added custom bypass domain: {domain}")
-            print("Note: run `vpn on` to re-apply updated bypass domains to active network interfaces.")
+            print("Note: run `byway on` to re-apply updated bypass domains to active network interfaces.")
             return 0
         if sub_action == "rm":
             if domain not in custom_bypass:
@@ -1674,7 +1679,7 @@ def cmd_rule(args: argparse.Namespace) -> int:
             sources["bypass_domains"] = custom_bypass
             save_sources(cfg_dir, sources)
             print(f"Removed custom bypass domain: {domain}")
-            print("Note: run `vpn on` to re-apply updated bypass domains to active network interfaces.")
+            print("Note: run `byway on` to re-apply updated bypass domains to active network interfaces.")
             return 0
         _eprint(f"Unknown bypass action: {sub_action}")
         return 2
@@ -1733,7 +1738,7 @@ def cmd_sub(args: argparse.Namespace) -> int:
         sources["subscriptions"] = subs
         save_sources(cfg_dir, sources)
         print(f"Added subscription {sub_id!r} ({redact_url(url)}).")
-        print("Next: run `vpn sync && vpn build && vpn reload` to pull and activate it.")
+        print("Next: run `byway sync && byway build && byway reload` to pull and activate it.")
         return 0
 
     if action == "rm":
@@ -1748,7 +1753,7 @@ def cmd_sub(args: argparse.Namespace) -> int:
         if target.get("primary"):
             _eprint(
                 f"Subscription {sub_id!r} is currently primary. "
-                "Run `mihomoctl sub set-primary <other-id>` first."
+                "Run `byway sub set-primary <other-id>` first."
             )
             return 1
         sources["subscriptions"] = [s for s in subs if s["id"] != sub_id]
@@ -1760,7 +1765,7 @@ def cmd_sub(args: argparse.Namespace) -> int:
             except OSError:
                 pass
         print(f"Removed subscription {sub_id!r}.")
-        print("Next: run `vpn build && vpn reload` to update active config.")
+        print("Next: run `byway build && byway reload` to update active config.")
         return 0
 
     if action == "set-primary":
@@ -1773,7 +1778,7 @@ def cmd_sub(args: argparse.Namespace) -> int:
         sources["subscriptions"] = subs
         save_sources(cfg_dir, sources)
         print(f"Primary subscription -> {sub_id!r}")
-        print("Next: run `vpn build && vpn reload` to apply baseline rules/DNS from the new primary.")
+        print("Next: run `byway build && byway reload` to apply baseline rules/DNS from the new primary.")
         return 0
 
     if action == "rename":
@@ -1794,7 +1799,7 @@ def cmd_sub(args: argparse.Namespace) -> int:
         sources["subscriptions"] = subs
         save_sources(cfg_dir, sources)
         print(msg)
-        print("Next: run `vpn build && vpn reload` to apply node renaming.")
+        print("Next: run `byway build && byway reload` to apply node renaming.")
         return 0
 
     _eprint(f"Unknown sub action: {action}")
@@ -1819,7 +1824,7 @@ def cmd_group(args: argparse.Namespace) -> int:
 
     if args.action == "select":
         if not args.group_name or not args.node_name:
-            _eprint("Usage: mihomoctl group select <group> <node>")
+            _eprint("Usage: byway group select <group> <node>")
             return 2
         encoded = urllib.parse.quote(args.group_name, safe="")
         code, body = _api_request(
@@ -1851,6 +1856,27 @@ def cmd_delay(args: argparse.Namespace) -> int:
     return 1
 
 
+def _resolve_proxy_chain(proxies: Dict[str, Any], group_name: str, max_depth: int = 8) -> List[str]:
+    """Follow nested Mihomo group selections from group_name down to the active leaf."""
+    start = proxies.get(group_name)
+    if not isinstance(start, dict):
+        return []
+    curr = start.get("now")
+    chain: List[str] = []
+    visited = {group_name}
+    while isinstance(curr, str) and curr and len(chain) < max_depth:
+        chain.append(curr)
+        if curr in visited:
+            break
+        visited.add(curr)
+        nxt = proxies.get(curr)
+        if isinstance(nxt, dict) and isinstance(nxt.get("now"), str) and nxt.get("now"):
+            curr = nxt["now"]
+        else:
+            break
+    return chain
+
+
 def _collect_status(
     cfg_dir: Path,
     port_override: Optional[int] = None,
@@ -1862,6 +1888,7 @@ def _collect_status(
     version = None
     mode = None
     proxy_now = None
+    proxy_chain: List[str] = []
     final_now = None
     try:
         code, body = _api_request(controller, secret, "GET", "/version", timeout=2)
@@ -1875,6 +1902,7 @@ def _collect_status(
             if pcode == 200:
                 proxies = json.loads(pbody.decode("utf-8")).get("proxies", {})
                 proxy_now = proxies.get(GROUP_PROXY, {}).get("now")
+                proxy_chain = _resolve_proxy_chain(proxies, GROUP_PROXY)
                 final_now = proxies.get(GROUP_FINAL, {}).get("now")
     except Exception:
         api_ok = False
@@ -1893,6 +1921,8 @@ def _collect_status(
         "system_proxy_conflict": proxy_conflicts_with_port(sys_proxy, mixed_port),
         "system_proxy_protocols": {k: f"{h}:{p}" for k, (h, p) in sys_proxy["protocols"].items()},
         "proxy_now": proxy_now,
+        "proxy_chain": proxy_chain,
+        "proxy_leaf": proxy_chain[-1] if proxy_chain else proxy_now,
         "final_now": final_now,
         "usage": load_usage_cache(cfg_dir),
     }
@@ -1914,7 +1944,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("System proxy: OFF (direct)")
     if st["core_running"]:
         mode_part = f"Mode: {st['mode']}  " if st.get("mode") else ""
-        print(f"{mode_part}Selection: {GROUP_PROXY}={st['proxy_now']}  {GROUP_FINAL}={st['final_now']}")
+        chain = st.get("proxy_chain") or []
+        proxy_display = " -> ".join(chain) if len(chain) > 1 else st["proxy_now"]
+        print(f"{mode_part}Selection: {GROUP_PROXY}={proxy_display}  {GROUP_FINAL}={st['final_now']}")
     usage_items = _ordered_usage_items(st.get("usage") or {})
     if usage_items:
         parts = [f"{it.get('label') or it.get('id')}: {format_usage_summary(it)}" for it in usage_items]
@@ -2102,7 +2134,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
         else:
             print(f"Could not copy secret automatically; read it from {cfg_dir / 'secret'}.")
     elif not secret:
-        print(f"Note: no secret found at {cfg_dir / 'secret'} (run `mihomoctl build` to generate one).")
+        print(f"Note: no secret found at {cfg_dir / 'secret'} (run `byway build` to generate one).")
     return 0
 
 
@@ -2293,7 +2325,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print("\nSetup complete! Next steps:")
     print(f"  1. Reload your shell: {_shell_reload_hint()}")
     print("  2. Turn off System Proxy in any existing proxy GUI (if running)")
-    print("  3. Enable proxy: byway on && byway doctor  (alias: vpn on)")
+    print("  3. Enable proxy: byway on && byway doctor")
     print("  4. Open MetaCubeXD panel: byway ui  (secret will be copied to clipboard automatically)")
     return 0
 

@@ -138,10 +138,5 @@ byway() {
     esac
 }
 
-# Backward-compatible shortcut alias.
-vpn() {
-    byway "$@"
-}
-
 # Sync current shell environment automatically on terminal startup.
 _byway_sync_env

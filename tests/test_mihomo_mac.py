@@ -33,6 +33,7 @@ from mihomo_mac.builder import (
 )
 from mihomo_mac.cli import (
     _effective_bypass_domains,
+    _resolve_proxy_chain,
     _safe_extract_menubar_zip,
     _shell_reload_hint,
     cmd_init,
@@ -134,6 +135,8 @@ class TestBuilder(unittest.TestCase):
         self.assertEqual(merged["secret"], "s3cr3t")
         self.assertEqual(merged["profile"], {"store-selected": True, "store-fake-ip": True})
         self.assertEqual(merged["find-process-mode"], "strict")
+        self.assertTrue(merged["unified-delay"])
+        self.assertTrue(merged["tcp-concurrent"])
         self.assertEqual([p["name"] for p in merged["proxies"]], ["Node-A", "Node-B"])
         self.assertEqual(merged["rules"], ["DOMAIN-SUFFIX,claude.ai,PROXY", "RULE-SET,geosite-cn,DIRECT", "MATCH,FINAL"])
         self.assertIn("dns", merged)
@@ -147,16 +150,20 @@ class TestBuilder(unittest.TestCase):
         self.assertTrue(groups[GROUP_URL_TEST]["lazy"])
         self.assertEqual(groups[GROUP_FINAL]["proxies"], [GROUP_PROXY, "DIRECT"])
 
-    def test_duplicate_name_rejected(self) -> None:
+    def test_duplicate_name_auto_disambiguated(self) -> None:
         sources = _sample_sources()
         sources["subscriptions"][1]["name_override"] = "Node-A"
         docs = {
             "primary-node": _sample_doc("orig-a"),
             "backup-node": _sample_doc("orig-b"),
         }
-        with self.assertRaises(ConfigError) as ctx:
-            merge_subscriptions(sources, docs, secret="x")
-        self.assertIn("Duplicate proxy name", str(ctx.exception))
+        merged = merge_subscriptions(sources, docs, secret="x")
+        self.assertEqual([p["name"] for p in merged["proxies"]], ["Node-A", "backup-node-Node-A"])
+        groups = {g["name"]: g for g in merged["proxy-groups"]}
+        self.assertEqual(
+            groups[GROUP_PROXY]["proxies"],
+            ["Node-A", "backup-node-Node-A", GROUP_FALLBACK, GROUP_URL_TEST, "DIRECT"],
+        )
 
     def test_reserved_name_rejected(self) -> None:
         sources = _sample_sources()
@@ -168,19 +175,111 @@ class TestBuilder(unittest.TestCase):
         with self.assertRaises(ConfigError):
             merge_subscriptions(sources, docs, secret="x")
 
-    def test_multi_proxy_subscription_prefixes_override(self) -> None:
+    def test_smart_layered_mixed_single_and_multi_node_subscriptions(self) -> None:
         sources = _sample_sources()
         multi_doc = {
             "mode": "rule",
             "proxies": [
-                {"name": "1", "type": "vless", "server": "203.0.113.2", "port": 443},
-                {"name": "2", "type": "vless", "server": "203.0.113.3", "port": 443},
+                {"name": "HK-01", "type": "vless", "server": "203.0.113.2", "port": 443},
+                {"name": "JP-02", "type": "vless", "server": "203.0.113.3", "port": 443},
             ],
             "rules": ["MATCH,PROXY"],
         }
         docs = {"primary-node": _sample_doc("orig-a"), "backup-node": multi_doc}
         merged = merge_subscriptions(sources, docs, secret="x")
-        self.assertEqual([p["name"] for p in merged["proxies"]], ["Node-A", "Node-B-1", "Node-B-2"])
+        # Multi-node sub nodes stay clean without redundant prefix; single-node keeps its override.
+        self.assertEqual([p["name"] for p in merged["proxies"]], ["Node-A", "HK-01", "JP-02"])
+
+        groups = {g["name"]: g for g in merged["proxy-groups"]}
+        # PROXY has single-node directly + multi-node as a dedicated subscription group.
+        self.assertEqual(
+            groups[GROUP_PROXY]["proxies"],
+            ["Node-A", "Node-B", GROUP_FALLBACK, GROUP_URL_TEST, "DIRECT"],
+        )
+        self.assertEqual(groups["Node-B"]["type"], "select")
+        self.assertEqual(groups["Node-B"]["proxies"], ["HK-01", "JP-02"])
+        # Global auto groups still cover all underlying nodes across subscriptions.
+        self.assertEqual(groups[GROUP_FALLBACK]["proxies"], ["Node-A", "HK-01", "JP-02"])
+        self.assertEqual(groups[GROUP_URL_TEST]["proxies"], ["Node-A", "HK-01", "JP-02"])
+
+    def test_smart_layered_multi_subs_dedup_and_group_collision_safety(self) -> None:
+        sources = {
+            "mixed_port": 7890,
+            "controller": "127.0.0.1:9090",
+            "log_level": "warning",
+            "subscriptions": [
+                {"id": "sub-a", "url": "https://example.invalid/a.yaml", "primary": True, "name_override": "AirportA"},
+                {"id": "sub-b", "url": "https://example.invalid/b.yaml", "primary": False, "name_override": "AirportB"},
+                {"id": "sub-c", "url": "https://example.invalid/c.yaml", "primary": False},
+            ],
+            "proxy_providers": {},
+        }
+        docs = {
+            "sub-a": {
+                "mode": "rule",
+                "proxies": [
+                    {"name": "HK-01", "type": "vless", "server": "198.51.100.1", "port": 443},
+                    {"name": "AirportA", "type": "vless", "server": "198.51.100.2", "port": 443},
+                ],
+                "proxy-groups": [
+                    {"name": "AI", "type": "select", "proxies": ["HK-01", "AirportA", GROUP_PROXY]},
+                    {"name": "sub-c", "type": "select", "proxies": [GROUP_PROXY, "DIRECT"]},
+                ],
+                "rules": ["DOMAIN-SUFFIX,openai.com,AI", "MATCH,FINAL"],
+            },
+            "sub-b": {
+                "mode": "rule",
+                "proxies": [
+                    {"name": "HK-01", "type": "trojan", "server": "198.51.100.3", "port": 443},
+                    {"name": "US-01", "type": "trojan", "server": "198.51.100.4", "port": 443},
+                ],
+            },
+            "sub-c": {
+                "mode": "rule",
+                "proxies": [
+                    {"name": "SG-01", "type": "ss", "server": "198.51.100.5", "port": 8388},
+                    {"name": "JP-01", "type": "ss", "server": "198.51.100.6", "port": 8388},
+                ],
+            },
+        }
+        merged = merge_subscriptions(sources, docs, secret="x")
+        group_names = [g["name"] for g in merged["proxy-groups"]]
+        groups = {g["name"]: g for g in merged["proxy-groups"]}
+
+        # Subscription group sub-c avoids colliding with primary custom group 'sub-c'.
+        self.assertIn("sub-c", groups)
+        self.assertIn("sub-c (sub)", groups)
+        self.assertEqual(
+            groups[GROUP_PROXY]["proxies"],
+            ["AirportA", "AirportB", "sub-c (sub)", GROUP_FALLBACK, GROUP_URL_TEST, "DIRECT"],
+        )
+        # Subscription groups appear immediately after PROXY.
+        self.assertEqual(group_names[:4], [GROUP_PROXY, "AirportA", "AirportB", "sub-c (sub)"])
+        # Node colliding with its own group name 'AirportA' is auto-disambiguated and remapped in custom groups.
+        self.assertEqual(groups["AirportA"]["proxies"], ["HK-01", "sub-a-AirportA"])
+        self.assertEqual(groups["AI"]["proxies"], ["HK-01", "sub-a-AirportA", GROUP_PROXY])
+        # Duplicate 'HK-01' in AirportB gets AirportB- prefix while unique 'US-01' stays clean.
+        self.assertEqual(groups["AirportB"]["proxies"], ["AirportB-HK-01", "US-01"])
+        self.assertEqual(groups["sub-c (sub)"]["proxies"], ["SG-01", "JP-01"])
+
+        # All proxy names and group names must be globally unique.
+        all_proxy_names = [p["name"] for p in merged["proxies"]]
+        self.assertEqual(len(all_proxy_names), len(set(all_proxy_names)))
+        self.assertEqual(len(group_names), len(set(group_names)))
+        self.assertFalse(set(all_proxy_names) & set(group_names))
+
+    def test_resolve_proxy_chain(self) -> None:
+        proxies = {
+            GROUP_PROXY: {"type": "Selector", "now": "AirportA"},
+            "AirportA": {"type": "Selector", "now": "HK-01"},
+            "HK-01": {"type": "VLESS"},
+            "LoopA": {"type": "Selector", "now": "LoopB"},
+            "LoopB": {"type": "Selector", "now": "LoopA"},
+        }
+        self.assertEqual(_resolve_proxy_chain(proxies, GROUP_PROXY), ["AirportA", "HK-01"])
+        self.assertEqual(_resolve_proxy_chain(proxies, "AirportA"), ["HK-01"])
+        # Cycle safety terminates cleanly
+        self.assertEqual(_resolve_proxy_chain(proxies, "LoopA"), ["LoopB", "LoopA"])
 
     def test_primary_count_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -840,7 +939,7 @@ class TestUpgradeAndMenubarInstall(unittest.TestCase):
                 'test "$all_proxy" = "socks5h://127.0.0.1:17890" && '
                 'byway env off >/dev/null && '
                 'test -z "${http_proxy:-}" && '
-                'vpn env status | grep -q "direct"'
+                'byway env status | grep -q "direct"'
             )
             proc = subprocess.run(
                 [shell_bin, "-c", script],

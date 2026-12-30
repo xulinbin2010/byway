@@ -46,6 +46,7 @@ struct AppSnapshot {
     let selectorGroups: [ProxyEntry]
     let autoGroups: [ProxyEntry]
     let globalGroup: ProxyEntry?
+    let groupsByName: [String: ProxyEntry]
     let nodeDelays: [String: Int]
     let allGroupNames: Set<String>
     let usageItems: [UsageEntry]
@@ -155,7 +156,14 @@ final class TrafficStreamClient: NSObject, URLSessionDataDelegate, @unchecked Se
 
 @MainActor
 final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private enum AppLanguage: String {
+        case auto = "auto"
+        case zh = "zh"
+        case en = "en"
+    }
+
     private static let showSpeedKey = "showSpeedInMenuBar"
+    private static let languageKey = "menuBarLanguage"
     private static let defaultTestURL = "https://www.gstatic.com/generate_204"
     private static let specialNames: Set<String> = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]
 
@@ -178,6 +186,60 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var showSpeedInMenuBar: Bool {
         get { UserDefaults.standard.bool(forKey: Self.showSpeedKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.showSpeedKey) }
+    }
+
+    private var languagePref: AppLanguage {
+        get {
+            let raw = UserDefaults.standard.string(forKey: Self.languageKey) ?? "auto"
+            return AppLanguage(rawValue: raw) ?? .auto
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Self.languageKey)
+        }
+    }
+
+    private var isChinese: Bool {
+        switch languagePref {
+        case .zh: return true
+        case .en: return false
+        case .auto:
+            return Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+        }
+    }
+
+    private func L(_ en: String, _ zh: String) -> String {
+        isChinese ? zh : en
+    }
+
+    private func displayName(_ raw: String) -> String {
+        if isChinese {
+            switch raw {
+            case "PROXY": return "代理节点"
+            case "FINAL": return "兜底规则"
+            case "GLOBAL": return "全局代理"
+            case "DIRECT": return "直连"
+            case "REJECT": return "拦截"
+            case "REJECT-DROP": return "静默丢弃"
+            default: return raw
+            }
+        } else {
+            switch raw {
+            case "故障转移": return "Fallback"
+            case "自动测速": return "Auto (Fastest)"
+            case "DIRECT": return "Direct"
+            case "REJECT": return "Reject"
+            default: return raw
+            }
+        }
+    }
+
+    private func displayMode(_ mode: String) -> String {
+        switch mode.lowercased() {
+        case "rule": return L("Rule", "规则分流")
+        case "global": return L("Global", "全局代理")
+        case "direct": return L("Direct", "直接连接")
+        default: return mode.capitalized
+        }
     }
 
     private let configDir: URL = {
@@ -245,7 +307,8 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.lastDownSpeed = down
                 self.hasTrafficSample = true
                 if let item = self.trafficMenuItem {
-                    item.title = "Traffic: ↑ \(self.formatRate(up))  ↓ \(self.formatRate(down))"
+                    let prefix = self.L("Traffic:", "实时速率：")
+                    item.title = "\(prefix) ↑ \(self.formatRate(up))  ↓ \(self.formatRate(down))"
                 }
                 if self.showSpeedInMenuBar, let snap = self.latest {
                     self.updateTitle(snap)
@@ -474,6 +537,7 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 selectorGroups: [],
                 autoGroups: [],
                 globalGroup: nil,
+                groupsByName: [:],
                 nodeDelays: [:],
                 allGroupNames: [],
                 usageItems: usage.items,
@@ -491,6 +555,7 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 selectorGroups: [],
                 autoGroups: [],
                 globalGroup: nil,
+                groupsByName: [:],
                 nodeDelays: [:],
                 allGroupNames: [],
                 usageItems: usage.items,
@@ -566,6 +631,11 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        var groupsByName: [String: ProxyEntry] = [:]
+        for g in selectorGroups { groupsByName[g.name] = g }
+        for g in autoGroups { groupsByName[g.name] = g }
+        if let gg = globalGroup { groupsByName[gg.name] = gg }
+
         return AppSnapshot(
             mixedPort: cfg.mixedPort,
             controller: cfg.controller,
@@ -575,12 +645,42 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             selectorGroups: selectorGroups,
             autoGroups: autoGroups,
             globalGroup: globalGroup,
+            groupsByName: groupsByName,
             nodeDelays: nodeDelays,
             allGroupNames: allGroupNames,
             usageItems: usage.items,
             usageUpdatedAt: usage.updatedAt,
             statusMessage: nil
         )
+    }
+
+    private func resolveChain(from groupName: String, snap: AppSnapshot) -> (chain: [String], leaf: String?, delay: Int?) {
+        guard let start = snap.groupsByName[groupName], let first = start.now, !first.isEmpty else {
+            return ([], nil, nil)
+        }
+        var chain: [String] = []
+        var visited: Set<String> = [groupName]
+        var current: String? = first
+        while let name = current, !name.isEmpty, chain.count < 8 {
+            chain.append(name)
+            if visited.contains(name) {
+                break
+            }
+            visited.insert(name)
+            if let nextGroup = snap.groupsByName[name], let nextNow = nextGroup.now, !nextNow.isEmpty {
+                current = nextNow
+            } else {
+                break
+            }
+        }
+        let leaf = chain.last
+        let delay: Int?
+        if let l = leaf, !Self.specialNames.contains(l), !snap.allGroupNames.contains(l) {
+            delay = effectiveDelay(for: l, snap: snap)
+        } else {
+            delay = nil
+        }
+        return (chain, leaf, delay)
     }
 
     private func effectiveDelay(for node: String, snap: AppSnapshot) -> Int? {
@@ -612,28 +712,32 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateTitle(_ snap: AppSnapshot) {
         if snap.sysProxy.conflict {
-            statusItem.button?.title = "⚠ Conflict"
+            statusItem.button?.title = L("⚠ Conflict", "⚠ 代理冲突")
             return
         }
         if !snap.coreOnline {
-            statusItem.button?.title = "⚠ Off"
+            statusItem.button?.title = L("⚠ Off", "⚠ 核心离线")
             return
         }
         if !snap.sysProxy.matchesPort {
-            statusItem.button?.title = "○ Direct"
+            statusItem.button?.title = L("○ Direct", "○ 直连")
             return
         }
 
         var base: String
         switch snap.mode {
         case "direct":
-            base = "● [Direct]"
+            base = L("● [Direct]", "● [直连]")
         case "global":
-            let node = snap.globalGroup?.now ?? snap.proxyGroup?.now ?? "GLOBAL"
-            base = "● [Global] \(node)"
+            let resolved = resolveChain(from: "GLOBAL", snap: snap)
+            let fallback = resolveChain(from: "PROXY", snap: snap)
+            let rawNode = resolved.leaf ?? fallback.leaf ?? snap.globalGroup?.now ?? snap.proxyGroup?.now ?? "GLOBAL"
+            let node = displayName(rawNode)
+            base = L("● [Global] \(node)", "● [全局] \(node)")
         default:
-            let node = snap.proxyGroup?.now ?? "PROXY"
-            base = "● \(node)"
+            let resolved = resolveChain(from: "PROXY", snap: snap)
+            let rawNode = resolved.leaf ?? snap.proxyGroup?.now ?? "PROXY"
+            base = "● \(displayName(rawNode))"
         }
 
         if showSpeedInMenuBar && hasTrafficSample {
@@ -643,25 +747,174 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.title = base
     }
 
+    private func formatCompactChain(_ resolved: (chain: [String], leaf: String?, delay: Int?), fallback: String) -> String {
+        guard let leaf = resolved.leaf, !leaf.isEmpty else {
+            return displayName(fallback)
+        }
+        let leafDisp = displayName(leaf)
+        let delayStr: String
+        if let d = resolved.delay, d > 0 {
+            delayStr = " · \(d) ms"
+        } else {
+            delayStr = ""
+        }
+        if resolved.chain.count > 1, let first = resolved.chain.first, first != leaf {
+            return "\(leafDisp) (\(displayName(first)))\(delayStr)"
+        }
+        return "\(leafDisp)\(delayStr)"
+    }
+
     private func formatNodeTitle(_ node: String, snap: AppSnapshot) -> String {
-        guard !Self.specialNames.contains(node), !snap.allGroupNames.contains(node) else {
-            return node
+        let label = displayName(node)
+        guard !Self.specialNames.contains(node) else {
+            return label
+        }
+        let timeoutWord = L("timeout", "超时")
+        if snap.groupsByName[node] != nil {
+            let resolved = resolveChain(from: node, snap: snap)
+            if let leaf = resolved.leaf, leaf != node {
+                let leafDisp = displayName(leaf)
+                if let d = resolved.delay {
+                    if d > 0 { return "\(label) (\(leafDisp) · \(d) ms)" }
+                    if d < 0 { return "\(label) (\(leafDisp) · \(timeoutWord))" }
+                }
+                return "\(label) (\(leafDisp))"
+            }
+            return label
         }
         if let d = effectiveDelay(for: node, snap: snap) {
             if d > 0 {
-                return "\(node)  ·  \(d) ms"
+                return "\(label)  ·  \(d) ms"
             }
             if d < 0 {
-                return "\(node)  ·  timeout"
+                return "\(label)  ·  \(timeoutWord)"
             }
         }
-        return node
+        return label
+    }
+
+    private func buildNestedSubgroupItem(
+        parentGroup: ProxyEntry,
+        subGroup: ProxyEntry,
+        snap: AppSnapshot
+    ) -> NSMenuItem {
+        let sub = NSMenu()
+        let isTesting = testingGroups.contains(subGroup.name)
+        let gLabel = displayName(subGroup.name)
+        let testTitle = isTesting
+            ? L("Testing \(gLabel)…", "正在测速 \(gLabel)…")
+            : L("Test Group Latency", "测速本组延迟")
+        let testItem = NSMenuItem(title: testTitle, action: #selector(testGroupLatency(_:)), keyEquivalent: "")
+        testItem.target = self
+        testItem.representedObject = subGroup.name
+        testItem.isEnabled = !isTesting && snap.coreOnline
+        sub.addItem(testItem)
+        sub.addItem(.separator())
+
+        let isParentActive = (parentGroup.now == subGroup.name)
+        for node in subGroup.all {
+            let item = NSMenuItem(
+                title: formatNodeTitle(node, snap: snap),
+                action: #selector(selectNestedProxyNode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = [
+                "parentGroup": parentGroup.name,
+                "group": subGroup.name,
+                "node": node,
+            ]
+            if subGroup.now == node {
+                item.state = isParentActive ? .on : .mixed
+            } else {
+                item.state = .off
+            }
+            sub.addItem(item)
+        }
+
+        let parentItem = NSMenuItem(
+            title: formatNodeTitle(subGroup.name, snap: snap),
+            action: nil,
+            keyEquivalent: ""
+        )
+        parentItem.state = isParentActive ? .on : .off
+        parentItem.submenu = sub
+        return parentItem
+    }
+
+    private func buildProxyGroupMenuItem(
+        _ proxyGroup: ProxyEntry,
+        selectorByName: [String: ProxyEntry],
+        snap: AppSnapshot
+    ) -> (item: NSMenuItem, nestedNames: Set<String>) {
+        let sub = NSMenu()
+        let isTesting = testingGroups.contains(proxyGroup.name)
+        let gLabel = displayName(proxyGroup.name)
+        let testTitle = isTesting
+            ? L("Testing \(gLabel)…", "正在测速 \(gLabel)…")
+            : L("Test Group Latency", "测速本组延迟")
+        let testItem = NSMenuItem(title: testTitle, action: #selector(testGroupLatency(_:)), keyEquivalent: "")
+        testItem.target = self
+        testItem.representedObject = proxyGroup.name
+        testItem.isEnabled = !isTesting && snap.coreOnline
+        sub.addItem(testItem)
+        sub.addItem(.separator())
+
+        let autoNames = Set(snap.autoGroups.map { $0.name })
+        var primaryMembers: [String] = []
+        var utilityMembers: [String] = []
+        for member in proxyGroup.all {
+            if Self.specialNames.contains(member) || autoNames.contains(member) {
+                utilityMembers.append(member)
+            } else {
+                primaryMembers.append(member)
+            }
+        }
+
+        var nestedNames: Set<String> = []
+
+        func addMember(_ member: String) {
+            if member != proxyGroup.name, member != "FINAL", let subGroup = selectorByName[member] {
+                nestedNames.insert(member)
+                sub.addItem(buildNestedSubgroupItem(parentGroup: proxyGroup, subGroup: subGroup, snap: snap))
+                return
+            }
+            let item = NSMenuItem(
+                title: formatNodeTitle(member, snap: snap),
+                action: #selector(selectProxyNode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = ["group": proxyGroup.name, "node": member]
+            item.state = (proxyGroup.now == member) ? .on : .off
+            sub.addItem(item)
+        }
+
+        for member in primaryMembers {
+            addMember(member)
+        }
+        if !primaryMembers.isEmpty && !utilityMembers.isEmpty {
+            sub.addItem(.separator())
+        }
+        for member in utilityMembers {
+            addMember(member)
+        }
+
+        let resolved = resolveChain(from: proxyGroup.name, snap: snap)
+        let activeDisplay = formatCompactChain(resolved, fallback: proxyGroup.now ?? "-")
+        let sep = L(": ", "：")
+        let parent = NSMenuItem(title: "\(gLabel)\(sep)\(activeDisplay)", action: nil, keyEquivalent: "")
+        parent.submenu = sub
+        return (parent, nestedNames)
     }
 
     private func buildGroupMenuItem(_ group: ProxyEntry, snap: AppSnapshot, selectable: Bool) -> NSMenuItem {
         let sub = NSMenu()
         let isTesting = testingGroups.contains(group.name)
-        let testTitle = isTesting ? "Testing \(group.name)…" : "Test Group Latency"
+        let gLabel = displayName(group.name)
+        let testTitle = isTesting
+            ? L("Testing \(gLabel)…", "正在测速 \(gLabel)…")
+            : L("Test Group Latency", "测速本组延迟")
         let testItem = NSMenuItem(title: testTitle, action: #selector(testGroupLatency(_:)), keyEquivalent: "")
         testItem.target = self
         testItem.representedObject = group.name
@@ -686,14 +939,10 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(item)
         }
 
-        let activeStr = group.now ?? "-"
-        let activeDelayStr: String
-        if let now = group.now, let d = effectiveDelay(for: now, snap: snap), d > 0 {
-            activeDelayStr = " · \(d) ms"
-        } else {
-            activeDelayStr = ""
-        }
-        let parent = NSMenuItem(title: "\(group.name): \(activeStr)\(activeDelayStr)", action: nil, keyEquivalent: "")
+        let resolved = resolveChain(from: group.name, snap: snap)
+        let activeDisplay = formatCompactChain(resolved, fallback: group.now ?? "-")
+        let sep = L(": ", "：")
+        let parent = NSMenuItem(title: "\(gLabel)\(sep)\(activeDisplay)", action: nil, keyEquivalent: "")
         parent.submenu = sub
         return parent
     }
@@ -703,32 +952,36 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trafficMenuItem = nil
 
         guard let snap = latest else {
-            menu.addItem(withTitle: "Loading…", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: L("Loading…", "加载中…"), action: nil, keyEquivalent: "")
             menu.addItem(.separator())
-            menu.addItem(makeItem("Quit", action: #selector(quitApp)))
+            menu.addItem(makeItem(L("Quit", "退出"), action: #selector(quitApp)))
             return
         }
 
         let headerTitle: String
         if snap.sysProxy.conflict {
-            headerTitle = "Status: Conflict (\(snap.sysProxy.summary))"
+            headerTitle = L("Status: Conflict (\(snap.sysProxy.summary))", "状态：代理冲突（\(snap.sysProxy.summary)）")
         } else if !snap.coreOnline {
-            headerTitle = "Status: Core offline"
+            headerTitle = L("Status: Core offline", "状态：核心未运行")
         } else if snap.sysProxy.matchesPort {
-            let node = (snap.mode == "global" ? snap.globalGroup?.now : snap.proxyGroup?.now) ?? "unknown"
-            let delayStr = (effectiveDelay(for: node, snap: snap).flatMap { $0 > 0 ? " · \($0) ms" : nil }) ?? ""
-            headerTitle = "Status: Active [\(snap.mode.capitalized)] · \(node)\(delayStr)"
+            let rootGroup = (snap.mode == "global") ? "GLOBAL" : "PROXY"
+            let resolved = resolveChain(from: rootGroup, snap: snap)
+            let fallback = (snap.mode == "global" ? snap.globalGroup?.now : snap.proxyGroup?.now) ?? "unknown"
+            let display = formatCompactChain(resolved, fallback: fallback)
+            let modeLabel = displayMode(snap.mode)
+            headerTitle = L("Status: Active [\(modeLabel)] · \(display)", "状态：已开启 [\(modeLabel)] · \(display)")
         } else {
-            headerTitle = "Status: Direct (core ready on :\(snap.mixedPort))"
+            headerTitle = L("Status: Direct (core ready on :\(snap.mixedPort))", "状态：直连（核心就绪 :\(snap.mixedPort)）")
         }
         let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
         if snap.coreOnline {
+            let prefix = L("Traffic:", "实时速率：")
             let rateText = hasTrafficSample
-                ? "Traffic: ↑ \(formatRate(lastUpSpeed))  ↓ \(formatRate(lastDownSpeed))"
-                : "Traffic: ↑ 0 B/s  ↓ 0 B/s"
+                ? "\(prefix) ↑ \(formatRate(lastUpSpeed))  ↓ \(formatRate(lastDownSpeed))"
+                : "\(prefix) ↑ 0 B/s  ↓ 0 B/s"
             let tItem = NSMenuItem(title: rateText, action: nil, keyEquivalent: "")
             tItem.isEnabled = false
             menu.addItem(tItem)
@@ -738,9 +991,12 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         if snap.sysProxy.matchesPort {
-            menu.addItem(makeItem("Disable System Proxy", action: #selector(disableProxy)))
+            menu.addItem(makeItem(L("Disable System Proxy", "关闭系统代理"), action: #selector(disableProxy)))
         } else {
-            let enableItem = makeItem("Enable System Proxy (:\(snap.mixedPort))", action: #selector(enableProxy))
+            let enableItem = makeItem(
+                L("Enable System Proxy (:\(snap.mixedPort))", "开启系统代理 (:\(snap.mixedPort))"),
+                action: #selector(enableProxy)
+            )
             enableItem.isEnabled = snap.coreOnline && !snap.sysProxy.conflict && !busy
             menu.addItem(enableItem)
         }
@@ -748,14 +1004,18 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Mode switcher (Rule / Global / Direct)
         if snap.coreOnline {
             let modeSub = NSMenu()
-            for (label, value) in [("Rule", "rule"), ("Global", "global"), ("Direct", "direct")] {
-                let mItem = NSMenuItem(title: label, action: #selector(selectMode(_:)), keyEquivalent: "")
+            for value in ["rule", "global", "direct"] {
+                let mItem = NSMenuItem(title: displayMode(value), action: #selector(selectMode(_:)), keyEquivalent: "")
                 mItem.target = self
                 mItem.representedObject = value
                 mItem.state = (snap.mode == value) ? .on : .off
                 modeSub.addItem(mItem)
             }
-            let modeParent = NSMenuItem(title: "Mode: \(snap.mode.capitalized)", action: nil, keyEquivalent: "")
+            let modeParent = NSMenuItem(
+                title: L("Mode: \(displayMode(snap.mode))", "模式：\(displayMode(snap.mode))"),
+                action: nil,
+                keyEquivalent: ""
+            )
             modeParent.submenu = modeSub
             menu.addItem(modeParent)
         }
@@ -768,13 +1028,22 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(buildGroupMenuItem(gg, snap: snap, selectable: true))
             }
 
-            let primaryNames: Set<String> = ["PROXY", "FINAL"]
-            let primarySelectors = snap.selectorGroups.filter { primaryNames.contains($0.name) }
-            let extraSelectors = snap.selectorGroups.filter { !primaryNames.contains($0.name) }
+            let selectorByName = Dictionary(uniqueKeysWithValues: snap.selectorGroups.map { ($0.name, $0) })
+            var hiddenNames: Set<String> = []
 
-            for g in primarySelectors {
-                menu.addItem(buildGroupMenuItem(g, snap: snap, selectable: true))
+            if let proxyGroup = selectorByName["PROXY"] {
+                let built = buildProxyGroupMenuItem(proxyGroup, selectorByName: selectorByName, snap: snap)
+                menu.addItem(built.item)
+                hiddenNames.insert("PROXY")
+                hiddenNames.formUnion(built.nestedNames)
             }
+
+            let finalGroup = selectorByName["FINAL"]
+            if finalGroup != nil {
+                hiddenNames.insert("FINAL")
+            }
+
+            let extraSelectors = snap.selectorGroups.filter { !hiddenNames.contains($0.name) }
 
             if extraSelectors.count <= 4 {
                 for g in extraSelectors {
@@ -788,30 +1057,41 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for g in extraSelectors.dropFirst(3) {
                     moreSub.addItem(buildGroupMenuItem(g, snap: snap, selectable: true))
                 }
-                let moreParent = NSMenuItem(title: "More Groups (\(extraSelectors.count - 3))", action: nil, keyEquivalent: "")
+                let moreCount = extraSelectors.count - 3
+                let moreParent = NSMenuItem(
+                    title: L("More Groups (\(moreCount))", "更多分组 (\(moreCount))"),
+                    action: nil,
+                    keyEquivalent: ""
+                )
                 moreParent.submenu = moreSub
                 menu.addItem(moreParent)
             }
 
-            if !snap.autoGroups.isEmpty {
-                let autoSub = NSMenu()
-                for g in snap.autoGroups {
-                    autoSub.addItem(buildGroupMenuItem(g, snap: snap, selectable: false))
+            if finalGroup != nil || !snap.autoGroups.isEmpty {
+                let advSub = NSMenu()
+                if let fg = finalGroup {
+                    advSub.addItem(buildGroupMenuItem(fg, snap: snap, selectable: true))
                 }
-                let autoParent = NSMenuItem(title: "Auto Groups (\(snap.autoGroups.count))", action: nil, keyEquivalent: "")
-                autoParent.submenu = autoSub
-                menu.addItem(autoParent)
+                if finalGroup != nil && !snap.autoGroups.isEmpty {
+                    advSub.addItem(.separator())
+                }
+                for g in snap.autoGroups {
+                    advSub.addItem(buildGroupMenuItem(g, snap: snap, selectable: false))
+                }
+                let advParent = NSMenuItem(title: L("Advanced Groups", "高级分组"), action: nil, keyEquivalent: "")
+                advParent.submenu = advSub
+                menu.addItem(advParent)
             }
         }
 
-        // Subscription usage
-        if !snap.usageItems.isEmpty {
-            menu.addItem(.separator())
-            let updatedSuffix = snap.usageUpdatedAt.flatMap { $0 > 0 ? " (\(formatShortTimestamp($0)))" : nil } ?? ""
-            let usageHeader = NSMenuItem(title: "Subscription Usage\(updatedSuffix)", action: nil, keyEquivalent: "")
-            usageHeader.isEnabled = false
-            menu.addItem(usageHeader)
-
+        // Subscription usage (compact single-row submenu with active-subscription summary)
+        menu.addItem(.separator())
+        let usageMenu = NSMenu()
+        if snap.usageItems.isEmpty {
+            let emptyItem = NSMenuItem(title: L("No cached usage yet", "暂无缓存流量数据"), action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            usageMenu.addItem(emptyItem)
+        } else {
             for item in snap.usageItems {
                 let name = item.label ?? item.id
                 let up = item.upload ?? 0
@@ -823,51 +1103,117 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let pct = min(999.9, (Double(used) / Double(total)) * 100.0)
                     line = "\(name): \(formatBytes(used)) / \(formatBytes(total)) (\(String(format: "%.1f", pct))%)"
                 } else {
-                    line = "\(name): \(formatBytes(used)) used"
+                    line = L("\(name): \(formatBytes(used)) used", "\(name)：已用 \(formatBytes(used))")
                 }
 
                 let detailMenu = NSMenu()
-                let upItem = NSMenuItem(title: "Upload: \(formatBytes(up))", action: nil, keyEquivalent: "")
+                let upItem = NSMenuItem(title: L("Upload: \(formatBytes(up))", "已上传：\(formatBytes(up))"), action: nil, keyEquivalent: "")
                 upItem.isEnabled = false
                 detailMenu.addItem(upItem)
 
-                let downItem = NSMenuItem(title: "Download: \(formatBytes(down))", action: nil, keyEquivalent: "")
+                let downItem = NSMenuItem(title: L("Download: \(formatBytes(down))", "已下载：\(formatBytes(down))"), action: nil, keyEquivalent: "")
                 downItem.isEnabled = false
                 detailMenu.addItem(downItem)
 
                 if total > 0 {
                     let rem = max(0, total - used)
-                    let remItem = NSMenuItem(title: "Remaining: \(formatBytes(rem))", action: nil, keyEquivalent: "")
+                    let remItem = NSMenuItem(title: L("Remaining: \(formatBytes(rem))", "剩余流量：\(formatBytes(rem))"), action: nil, keyEquivalent: "")
                     remItem.isEnabled = false
                     detailMenu.addItem(remItem)
                 }
                 if let exp = item.expire, exp > 0 {
-                    let expItem = NSMenuItem(title: "Expires: \(formatDateOnly(exp))", action: nil, keyEquivalent: "")
+                    let expItem = NSMenuItem(title: L("Expires: \(formatDateOnly(exp))", "到期时间：\(formatDateOnly(exp))"), action: nil, keyEquivalent: "")
                     expItem.isEnabled = false
                     detailMenu.addItem(expItem)
                 }
                 detailMenu.addItem(.separator())
-                detailMenu.addItem(makeItem("Refresh Usage", action: #selector(refreshUsage)))
+                detailMenu.addItem(makeItem(L("Refresh Usage", "刷新流量"), action: #selector(refreshUsage)))
 
                 let row = NSMenuItem(title: line, action: nil, keyEquivalent: "")
                 row.submenu = detailMenu
-                menu.addItem(row)
+                usageMenu.addItem(row)
+            }
+            if let ts = snap.usageUpdatedAt, ts > 0 {
+                usageMenu.addItem(.separator())
+                let updItem = NSMenuItem(
+                    title: L("Updated: \(formatShortTimestamp(ts))", "更新于：\(formatShortTimestamp(ts))"),
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                updItem.isEnabled = false
+                usageMenu.addItem(updItem)
             }
         }
+        usageMenu.addItem(.separator())
+        usageMenu.addItem(makeItem(L("Refresh Usage", "刷新流量"), action: #selector(refreshUsage)))
+
+        let usageTitle: String
+        if snap.usageItems.isEmpty {
+            usageTitle = L("Subscription Usage", "订阅流量")
+        } else {
+            let activeTop = snap.proxyGroup?.now
+            let matched = activeTop.flatMap { top in
+                snap.usageItems.first { ($0.label ?? $0.id) == top || $0.id == top }
+            }
+            if let m = matched {
+                let name = m.label ?? m.id
+                let used = (m.upload ?? 0) + (m.download ?? 0)
+                let total = m.total ?? 0
+                if total > 0 {
+                    let pct = min(999.9, (Double(used) / Double(total)) * 100.0)
+                    usageTitle = L("Usage: \(name) \(String(format: "%.1f", pct))%", "流量：\(name) \(String(format: "%.1f", pct))%")
+                } else {
+                    usageTitle = L("Usage: \(name) \(formatBytes(used))", "流量：\(name) \(formatBytes(used))")
+                }
+            } else {
+                usageTitle = L("Subscription Usage (\(snap.usageItems.count))", "订阅流量 (\(snap.usageItems.count))")
+            }
+        }
+        let usageParent = NSMenuItem(title: usageTitle, action: nil, keyEquivalent: "")
+        usageParent.submenu = usageMenu
+        menu.addItem(usageParent)
 
         menu.addItem(.separator())
-        let speedToggle = makeItem("Show Speed in Menu Bar", action: #selector(toggleShowSpeed))
+        let speedToggle = makeItem(L("Show Speed in Menu Bar", "状态栏显示网速"), action: #selector(toggleShowSpeed))
         speedToggle.state = showSpeedInMenuBar ? .on : .off
         menu.addItem(speedToggle)
-        menu.addItem(makeItem("Refresh Usage", action: #selector(refreshUsage)))
-        menu.addItem(makeItem("Open MetaCubeXD Panel", action: #selector(openPanel)))
-        menu.addItem(makeItem("Copy Panel Secret", action: #selector(copyPanelSecret)))
-        menu.addItem(makeItem("Reload Config", action: #selector(reloadConfig)))
-        menu.addItem(makeItem("Sync & Reload", action: #selector(syncAndReload)))
-        menu.addItem(makeItem("View Core Logs", action: #selector(openLogs)))
+
+        // Language selector (Auto / 简体中文 / English)
+        let langSub = NSMenu()
+        let langOptions: [(AppLanguage, String)] = [
+            (.auto, L("System Default", "跟随系统")),
+            (.zh, "简体中文"),
+            (.en, "English"),
+        ]
+        for (lang, label) in langOptions {
+            let lItem = NSMenuItem(title: label, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+            lItem.target = self
+            lItem.representedObject = lang.rawValue
+            lItem.state = (languagePref == lang) ? .on : .off
+            langSub.addItem(lItem)
+        }
+        let langCurrent: String
+        switch languagePref {
+        case .auto: langCurrent = L("Auto", "自动")
+        case .zh: langCurrent = "简体中文"
+        case .en: langCurrent = "English"
+        }
+        let langParent = NSMenuItem(
+            title: L("Language: \(langCurrent)", "语言：\(langCurrent)"),
+            action: nil,
+            keyEquivalent: ""
+        )
+        langParent.submenu = langSub
+        menu.addItem(langParent)
+
+        menu.addItem(makeItem(L("Open MetaCubeXD Panel", "打开 MetaCubeXD 面板"), action: #selector(openPanel)))
+        menu.addItem(makeItem(L("Copy Panel Secret", "复制面板密钥"), action: #selector(copyPanelSecret)))
+        menu.addItem(makeItem(L("Reload Config", "热重载配置"), action: #selector(reloadConfig)))
+        menu.addItem(makeItem(L("Sync & Reload", "同步订阅并重载"), action: #selector(syncAndReload)))
+        menu.addItem(makeItem(L("View Core Logs", "查看核心日志"), action: #selector(openLogs)))
         menu.addItem(.separator())
-        menu.addItem(makeItem("Rescue (Reset to Direct)", action: #selector(runRescue)))
-        menu.addItem(makeItem("Quit", action: #selector(quitApp), key: "q"))
+        menu.addItem(makeItem(L("Rescue (Reset to Direct)", "紧急恢复（重置为直连）"), action: #selector(runRescue)))
+        menu.addItem(makeItem(L("Quit", "退出"), action: #selector(quitApp), key: "q"))
     }
 
     private func makeItem(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
@@ -907,7 +1253,8 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let cb = onDone {
                     cb(code, combined)
                 } else if code != 0 {
-                    self.showAlert(title: "Byway", message: combined.isEmpty ? "Command failed (\(code))" : combined)
+                    let fallbackMsg = self.L("Command failed (\(code))", "命令执行失败（退出码 \(code)）")
+                    self.showAlert(title: "Byway", message: combined.isEmpty ? fallbackMsg : combined)
                 }
                 self.refreshState()
             }
@@ -919,7 +1266,7 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: L("OK", "好"))
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
@@ -936,6 +1283,16 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
+    @objc private func selectLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let lang = AppLanguage(rawValue: raw) else { return }
+        languagePref = lang
+        if let snap = latest {
+            updateTitle(snap)
+        }
+        rebuildMenu()
+    }
+
     @objc private func selectMode(_ sender: NSMenuItem) {
         guard let targetMode = sender.representedObject as? String else { return }
         let cfg = loadRuntimeConfig()
@@ -946,7 +1303,10 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let res = self.apiRequestSync(baseURL: base, secret: cfg.secret, method: "PATCH", path: "/configs", body: payload, timeout: 4.0)
             DispatchQueue.main.async {
                 if res.status != 200 && res.status != 204 {
-                    self.showAlert(title: "Switch Mode Failed", message: res.error ?? "Controller HTTP \(res.status)")
+                    self.showAlert(
+                        title: self.L("Switch Mode Failed", "切换模式失败"),
+                        message: res.error ?? "Controller HTTP \(res.status)"
+                    )
                 }
                 self.refreshState()
             }
@@ -968,7 +1328,49 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let res = self.apiRequestSync(baseURL: base, secret: cfg.secret, method: "PUT", path: "/proxies/\(encodedGroup)", body: payload, timeout: 4.0)
             DispatchQueue.main.async {
                 if res.status != 200 && res.status != 204 {
-                    self.showAlert(title: "Switch Node Failed", message: res.error ?? "Controller HTTP \(res.status)")
+                    self.showAlert(
+                        title: self.L("Switch Node Failed", "切换节点失败"),
+                        message: res.error ?? "Controller HTTP \(res.status)"
+                    )
+                }
+                self.refreshState()
+            }
+        }
+    }
+
+    @objc private func selectNestedProxyNode(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let parentGroup = info["parentGroup"],
+              let group = info["group"],
+              let node = info["node"] else { return }
+        let cfg = loadRuntimeConfig()
+        let base = controllerBaseURL(cfg.controller)
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        let encodedGroup = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
+        let encodedParent = parentGroup.addingPercentEncoding(withAllowedCharacters: allowed) ?? parentGroup
+        let nodePayload = try? JSONSerialization.data(withJSONObject: ["name": node])
+        let parentPayload = try? JSONSerialization.data(withJSONObject: ["name": group])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let r1 = self.apiRequestSync(baseURL: base, secret: cfg.secret, method: "PUT", path: "/proxies/\(encodedGroup)", body: nodePayload, timeout: 4.0)
+            guard r1.status == 200 || r1.status == 204 else {
+                DispatchQueue.main.async {
+                    self.showAlert(
+                        title: self.L("Switch Node Failed", "切换节点失败"),
+                        message: r1.error ?? "Controller HTTP \(r1.status)"
+                    )
+                    self.refreshState()
+                }
+                return
+            }
+            let r2 = self.apiRequestSync(baseURL: base, secret: cfg.secret, method: "PUT", path: "/proxies/\(encodedParent)", body: parentPayload, timeout: 4.0)
+            DispatchQueue.main.async {
+                if r2.status != 200 && r2.status != 204 {
+                    self.showAlert(
+                        title: self.L("Switch Group Failed", "切换分组失败"),
+                        message: r2.error ?? "Controller HTTP \(r2.status)"
+                    )
                 }
                 self.refreshState()
             }
@@ -1022,8 +1424,12 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshUsage() {
         runCLI(["usage", "--refresh"]) { [weak self] code, msg in
+            guard let self = self else { return }
             if code != 0 {
-                self?.showAlert(title: "Usage Refresh Failed", message: msg.isEmpty ? "Failed to refresh usage" : msg)
+                self.showAlert(
+                    title: self.L("Usage Refresh Failed", "刷新流量失败"),
+                    message: msg.isEmpty ? self.L("Failed to refresh usage", "无法获取订阅流量信息") : msg
+                )
             }
         }
     }
@@ -1048,17 +1454,30 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func copyPanelSecret() {
         let cfg = loadRuntimeConfig()
         if cfg.secret.isEmpty {
-            showAlert(title: "Byway", message: "No secret found in \(configDir.path)/secret. Run `byway build` first.")
+            showAlert(
+                title: "Byway",
+                message: L(
+                    "No secret found in \(configDir.path)/secret. Run `byway build` first.",
+                    "未在 \(configDir.path)/secret 找到密钥，请先运行 `byway build`。"
+                )
+            )
             return
         }
         copyToPasteboard(cfg.secret)
-        showAlert(title: "Byway", message: "Controller secret copied to clipboard. Press Cmd+V in MetaCubeXD Endpoint Setup.")
+        showAlert(
+            title: "Byway",
+            message: L(
+                "Controller secret copied to clipboard. Press Cmd+V in MetaCubeXD Endpoint Setup.",
+                "面板密钥已复制到剪贴板，在 MetaCubeXD 设置页按 Cmd+V 粘贴即可。"
+            )
+        )
     }
 
     @objc private func reloadConfig() {
         runCLI(["service", "reload"]) { [weak self] code, msg in
+            guard let self = self else { return }
             if code != 0 {
-                self?.showAlert(title: "Reload Failed", message: msg)
+                self.showAlert(title: self.L("Reload Failed", "重载配置失败"), message: msg)
             }
         }
     }
@@ -1067,17 +1486,17 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         runCLI(["sync"]) { [weak self] code, msg in
             guard let self = self else { return }
             if code != 0 {
-                self.showAlert(title: "Sync Failed", message: msg)
+                self.showAlert(title: self.L("Sync Failed", "同步订阅失败"), message: msg)
                 return
             }
             self.runCLI(["build"]) { bCode, bMsg in
                 if bCode != 0 {
-                    self.showAlert(title: "Build Failed", message: bMsg)
+                    self.showAlert(title: self.L("Build Failed", "生成配置失败"), message: bMsg)
                     return
                 }
                 self.runCLI(["service", "reload"]) { rCode, rMsg in
                     if rCode != 0 {
-                        self.showAlert(title: "Reload Failed", message: rMsg)
+                        self.showAlert(title: self.L("Reload Failed", "重载配置失败"), message: rMsg)
                     }
                 }
             }
@@ -1089,13 +1508,17 @@ final class MihomoMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if FileManager.default.fileExists(atPath: logURL.path) {
             NSWorkspace.shared.open(logURL)
         } else {
-            showAlert(title: "Logs", message: "No log file found at \(logURL.path)")
+            showAlert(
+                title: L("Logs", "核心日志"),
+                message: L("No log file found at \(logURL.path)", "未找到日志文件：\(logURL.path)")
+            )
         }
     }
 
     @objc private func runRescue() {
         runCLI(["rescue"]) { [weak self] _, msg in
-            self?.showAlert(title: "Rescue Complete", message: msg)
+            guard let self = self else { return }
+            self.showAlert(title: self.L("Rescue Complete", "紧急恢复完成"), message: msg)
         }
     }
 

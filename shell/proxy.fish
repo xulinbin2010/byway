@@ -154,10 +154,5 @@ function byway
     end
 end
 
-# Backward-compatible shortcut alias.
-function vpn
-    byway $argv
-end
-
 # Sync current shell environment automatically on terminal startup.
 _byway_sync_env

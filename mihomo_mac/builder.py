@@ -419,7 +419,49 @@ def _apply_name_override(
     return result, rename_map
 
 
+def _allocate_group_name(sub_label: str, sub_id: str, used: set[str]) -> str:
+    """Choose a unique proxy-group name for a multi-node subscription."""
+    if sub_label not in used:
+        return sub_label
+    if sub_label != sub_id:
+        cand = f"{sub_label} ({sub_id})"
+        if cand not in used:
+            return cand
+    cand = f"{sub_label} (sub)"
+    if cand not in used:
+        return cand
+    idx = 2
+    while True:
+        cand = f"{sub_label} (sub-{idx})"
+        if cand not in used:
+            return cand
+        idx += 1
+
+
+def _allocate_node_name(desired: str, sub_label: str, sub_id: str, used: set[str]) -> str:
+    """Keep node names clean; only prefix/disambiguate when colliding with existing names."""
+    if desired not in used:
+        return desired
+    candidates: List[str] = []
+    if desired != sub_label and not desired.startswith(f"{sub_label}-"):
+        candidates.append(f"{sub_label}-{desired}")
+    if sub_id != sub_label and not desired.startswith(f"{sub_id}-"):
+        candidates.append(f"{sub_id}-{desired}")
+    for cand in candidates:
+        if cand not in used:
+            return cand
+    base = candidates[0] if candidates else f"{sub_id}-{desired}"
+    idx = 2
+    while True:
+        cand = f"{base}-{idx}"
+        if cand not in used:
+            return cand
+        idx += 1
+
+
 def _build_proxy_groups(
+    proxy_entries: List[str],
+    subscription_groups: List[Dict[str, Any]],
     static_node_names: List[str],
     primary_doc: Dict[str, Any],
     provider_names: List[str],
@@ -429,7 +471,7 @@ def _build_proxy_groups(
     proxy_select: Dict[str, Any] = {
         "name": GROUP_PROXY,
         "type": "select",
-        "proxies": [*static_node_names, GROUP_FALLBACK, GROUP_URL_TEST, "DIRECT"],
+        "proxies": [*proxy_entries, GROUP_FALLBACK, GROUP_URL_TEST, "DIRECT"],
     }
     if provider_names:
         proxy_select["use"] = list(provider_names)
@@ -471,7 +513,7 @@ def _build_proxy_groups(
         "proxies": final_proxies,
     }
 
-    groups = [proxy_select, fallback_group, url_test_group, final_group]
+    groups: List[Dict[str, Any]] = [proxy_select, *subscription_groups, fallback_group, url_test_group, final_group]
     existing_names = {g["name"] for g in groups}
 
     # Preserve custom groups from primary subscription (remapping renamed nodes cleanly).
@@ -503,26 +545,100 @@ def merge_subscriptions(
     ordered_subs = [primary_sub] + [s for s in subs if not s.get("primary")]
 
     primary_doc = loaded_docs[primary_sub["id"]]
+    layered = len(ordered_subs) >= 2
+
+    # Validate explicit name_override against reserved names up front.
+    for sub in ordered_subs:
+        override = (sub.get("name_override") or "").strip()
+        if override and override in RESERVED_PROXY_NAMES:
+            raise ConfigError(
+                f"Subscription {sub['id']!r} name_override {override!r} collides with a reserved name"
+            )
+
+    # Collect custom group names from primary subscription so subscription groups and
+    # disambiguated node names never collide with primary rules' group targets.
+    primary_custom_group_names: set[str] = set()
+    for existing in primary_doc.get("proxy-groups", []) or []:
+        if isinstance(existing, dict):
+            gname = existing.get("name")
+            if isinstance(gname, str) and gname and gname not in RESERVED_PROXY_NAMES:
+                primary_custom_group_names.add(gname)
+
+    sub_group_name_by_id: Dict[str, str] = {}
+    reserved_for_groups: set[str] = set(RESERVED_PROXY_NAMES) | primary_custom_group_names
+    if layered:
+        for sub in ordered_subs:
+            sub_id = sub["id"]
+            if len(loaded_docs[sub_id]["proxies"]) > 1:
+                sub_label = (sub.get("name_override") or "").strip() or sub_id
+                gname = _allocate_group_name(sub_label, sub_id, reserved_for_groups)
+                sub_group_name_by_id[sub_id] = gname
+                reserved_for_groups.add(gname)
 
     merged_proxies: List[Dict[str, Any]] = []
-    seen_names: Dict[str, str] = {}
+    used_names: set[str] = set(reserved_for_groups)
     primary_rename_map: Dict[str, str] = {}
-    for sub in ordered_subs:
+    proxy_entries: List[str] = []
+    subscription_groups: List[Dict[str, Any]] = []
+
+    if not layered:
+        # Single subscription: keep flat PROXY layout and existing name_override behavior.
+        sub = ordered_subs[0]
         sub_id = sub["id"]
-        doc = loaded_docs[sub_id]
-        renamed, rmap = _apply_name_override(doc["proxies"], sub.get("name_override"))
-        if sub is primary_sub:
-            primary_rename_map = rmap
+        sub_label = (sub.get("name_override") or "").strip() or sub_id
+        renamed, rmap = _apply_name_override(loaded_docs[sub_id]["proxies"], sub.get("name_override"))
+        primary_rename_map = dict(rmap)
         for proxy in renamed:
-            name = proxy["name"]
-            if name in RESERVED_PROXY_NAMES:
-                raise ConfigError(f"Proxy name {name!r} in subscription {sub_id!r} collides with a reserved name")
-            if name in seen_names:
-                raise ConfigError(
-                    f"Duplicate proxy name {name!r} found in subscriptions {seen_names[name]!r} and {sub_id!r}"
-                )
-            seen_names[name] = sub_id
+            orig_name = proxy["name"]
+            if orig_name in RESERVED_PROXY_NAMES:
+                raise ConfigError(f"Proxy name {orig_name!r} in subscription {sub_id!r} collides with a reserved name")
+            final_name = _allocate_node_name(orig_name, sub_label, sub_id, used_names)
+            if final_name != orig_name:
+                proxy["name"] = final_name
+                # Update rename map if an originally unmapped node had to be disambiguated.
+                mapped_key = next((k for k, v in rmap.items() if v == orig_name), orig_name)
+                primary_rename_map.setdefault(mapped_key, final_name)
+            used_names.add(final_name)
             merged_proxies.append(proxy)
+            proxy_entries.append(final_name)
+    else:
+        # Multi-subscription smart layering:
+        # - Multi-node subscriptions get their own select group (nodes keep original names,
+        #   auto-prefixed only on collision).
+        # - Single-node subscriptions enter PROXY directly without a redundant wrapper group.
+        for sub in ordered_subs:
+            sub_id = sub["id"]
+            doc = loaded_docs[sub_id]
+            raw_proxies = doc["proxies"]
+            override = (sub.get("name_override") or "").strip() or None
+            sub_label = override or sub_id
+            is_single = len(raw_proxies) == 1
+
+            sub_nodes: List[str] = []
+            for item in raw_proxies:
+                copied = dict(item)
+                orig_name = copied["name"].strip()
+                desired_name = override if (is_single and override) else orig_name
+                final_name = _allocate_node_name(desired_name, sub_label, sub_id, used_names)
+                copied["name"] = final_name
+                if sub is primary_sub and orig_name != final_name:
+                    primary_rename_map.setdefault(orig_name, final_name)
+                used_names.add(final_name)
+                merged_proxies.append(copied)
+                sub_nodes.append(final_name)
+
+            if is_single:
+                proxy_entries.append(sub_nodes[0])
+            else:
+                gname = sub_group_name_by_id[sub_id]
+                proxy_entries.append(gname)
+                subscription_groups.append(
+                    {
+                        "name": gname,
+                        "type": "select",
+                        "proxies": sub_nodes,
+                    }
+                )
 
     static_node_names = [p["name"] for p in merged_proxies]
 
@@ -546,6 +662,10 @@ def merge_subscriptions(
             config[key] = primary_doc[key]
     if "mode" not in config:
         config["mode"] = "rule"
+    if "unified-delay" not in config:
+        config["unified-delay"] = True
+    if "tcp-concurrent" not in config:
+        config["tcp-concurrent"] = True
 
     if isinstance(primary_doc.get("dns"), dict) and primary_doc["dns"]:
         config["dns"] = primary_doc["dns"]
@@ -581,7 +701,12 @@ def merge_subscriptions(
     if merged_providers:
         config["proxy-providers"] = merged_providers
     config["proxy-groups"] = _build_proxy_groups(
-        static_node_names, primary_doc, provider_names, primary_rename_map
+        proxy_entries,
+        subscription_groups,
+        static_node_names,
+        primary_doc,
+        provider_names,
+        primary_rename_map,
     )
 
     primary_rules = primary_doc.get("rules")
@@ -623,7 +748,7 @@ def validate_with_mihomo(config_dir: Path, config_path: Path, mihomo_bin: Option
     """Run `mihomo -d <dir> -f <file> -t` and raise ConfigError on failure."""
     binary = mihomo_bin or default_mihomo_bin()
     if not binary.exists():
-        raise ConfigError(f"Mihomo binary not found at {binary}; run `mihomoctl install-core` first")
+        raise ConfigError(f"Mihomo binary not found at {binary}; run `byway install-core` first")
     proc = subprocess.run(
         [str(binary), "-d", str(config_dir), "-f", str(config_path), "-t"],
         capture_output=True,
@@ -659,7 +784,7 @@ def build_config(
         sub_id = sub["id"]
         cache_path = sources_cache_dir / f"{sub_id}.yaml"
         if not cache_path.exists():
-            raise ConfigError(f"Missing cached subscription {cache_path}; run `mihomoctl sync` first")
+            raise ConfigError(f"Missing cached subscription {cache_path}; run `byway sync` first")
         raw = cache_path.read_text(encoding="utf-8")
         loaded_docs[sub_id] = parse_subscription_content(raw, sub_id)
 
